@@ -179,7 +179,7 @@
 
 .regex-perf-kit .rpk-limits .rpk-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
     gap: 2px 28px;
     margin: 6px 0 0 14px;
 }
@@ -240,6 +240,7 @@
 
 .regex-perf-kit .rpk-table-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
     justify-content: space-between;
     gap: 12px;
@@ -326,8 +327,10 @@
     cursor: pointer;
 }
 
-.regex-perf-kit .rpk-table tr.rpk-script:hover td {
-    background: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 5%, transparent);
+@media (hover: hover) {
+    .regex-perf-kit .rpk-table tr.rpk-script:hover td {
+        background: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 5%, transparent);
+    }
 }
 
 /* the script that takes half or more of the time */
@@ -349,8 +352,10 @@
     cursor: pointer;
 }
 
-.regex-perf-kit .rpk-act span:hover {
-    opacity: 1;
+@media (hover: hover) {
+    .regex-perf-kit .rpk-act span:hover {
+        opacity: 1;
+    }
 }
 
 /* the time a script costs, from its stopwatch */
@@ -456,4 +461,42 @@
 .regex-perf-kit .rpk-lint .rpk-edit {
     cursor: pointer;
     margin-left: 0.3em;
+}
+
+/* A control whose work is running: a measurement, clearing saved results, a lint fix, turning a script off. */
+.regex-perf-kit.rpk-measuring #rpk_measure,
+.regex-perf-kit.rpk-measuring .rpk-act .rpk-measure-row,
+.regex-perf-kit.rpk-busy-clear #rpk_clear_persist,
+.regex-perf-kit.rpk-busy-fix .rpk-fix,
+.regex-perf-kit.rpk-busy-off .rpk-act .rpk-off {
+    opacity: 0.4;
+    cursor: progress;
+}
+
+/* Touch screens: no hover reveals the row actions, and a finger needs a larger target than the icons (16px). */
+@media (pointer: coarse) {
+    .regex-perf-kit .rpk-act span,
+    .regex-perf-kit .rpk-badge,
+    .regex-perf-kit .rpk-lint .rpk-edit {
+        display: inline-block;
+        min-width: 28px;
+        min-height: 28px;
+        line-height: 28px;
+        padding: 0 2px;
+        box-sizing: border-box;
+        text-align: center;
+        vertical-align: middle;
+    }
+
+    .regex-perf-kit .rpk-act span {
+        opacity: 0.75;
+    }
+
+    .regex-perf-kit .rpk-act .rpk-row-ms {
+        min-width: 0;
+    }
+
+    .regex-perf-kit .rpk-lint .rpk-fix {
+        padding: 6px 0.8em;
+    }
 }

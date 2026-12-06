@@ -1237,3 +1237,87 @@ test('⑤ follows SillyTavern\'s deletions: a deleted chat, group chat or charac
     assert.equal(r.openChatEntries, 0, 'the open chat was the deleted character\'s: its rows in memory went too');
     assert.deepEqual([r.usage.dbRows, r.usage.dbBytes], [r.usage.scanRows, r.usage.scanBytes], 'the usage figures match a scan of the database');
 });
+
+// ---- 0.5.7 ----
+
+test('fail-safe: with getContext() throwing, every message renders as in SillyTavern alone; after 20 errors the extension steps aside', async ({ each }) => {
+    const r = await each('faultSafety', { mode: 'context' }, { variants: ['none', 'current'] });
+    assert.deepEqual(r.current.outs, r.none.outs);
+    assert.equal(r.current.faults.count, 20, JSON.stringify(r.current.faults));
+    assert.equal(r.current.faults.steppedAside, true);
+    assert.equal(r.current.engineGets, 'RegExp', 'the engine gets its own RegExps');
+    assert.equal(r.current.errors, 2, 'the first error and the step aside are logged, nothing more');
+    assert.match(r.current.warning ?? '', /^⚠ Stopped after 20 internal errors: SillyTavern runs as without this extension until the page is reloaded\. First: /);
+    assert.equal(r.current.toasts.length, 1, 'one toast when it steps aside');
+});
+
+test('fail-safe: a run whose own preparation throws falls back to SillyTavern\'s replace', async ({ each }) => {
+    const r = await each('faultSafety', { mode: 'replace' }, { variants: ['none', 'current'] });
+    assert.deepEqual(r.current.outs, r.none.outs);
+    assert.deepEqual({ count: r.current.faults.count, steppedAside: r.current.faults.steppedAside, first: r.current.faults.first }, { count: 10, steppedAside: false, first: { where: 'A regex run', message: 'probe: static values' } }, 'one error per message: the {{user}} script');
+    assert.equal(r.current.engineGets, 'PerfRegExp');
+    assert.equal(r.current.errors, 1, 'the first error is logged');
+    assert.equal(r.current.warning, '⚠ Internal errors: 10, each handled as SillyTavern alone would. First: A regex run: probe: static values');
+});
+
+test('saved settings of the wrong kind or out of range are repaired when the extension loads; the panel shows the repaired values', async ({ open }) => {
+    const p = await open('current', { settings: { schema: 1, memoMaxEntries: null, persistDbMaxMB: 0, memo: 'yes', streamingThrottleMs: '250', fuseLen: 5, breakerCount: 1e9, lint: false, ui: [1], custom: 'kept' } });
+    try {
+        const r = await p.run('settingsState');
+        const pick = (o) => ({ memoMaxEntries: o.memoMaxEntries, persistDbMaxMB: o.persistDbMaxMB, memo: o.memo, streamingThrottleMs: o.streamingThrottleMs, fuseLen: o.fuseLen, breakerCount: o.breakerCount, lint: o.lint, ui: o.ui, custom: o.custom });
+        assert.deepEqual(pick(r.settings), { memoMaxEntries: 3000, persistDbMaxMB: 1, memo: true, streamingThrottleMs: 250, fuseLen: 1000, breakerCount: 100, lint: false, ui: {}, custom: 'kept' }, 'wrong kinds get the default, numbers are held to their range, valid values and unknown keys stay');
+        assert.equal(r.warnings.length, 1);
+        for (const part of ['memoMaxEntries: null → 3000', 'persistDbMaxMB: 0 → 1', 'memo: "yes" → true', 'streamingThrottleMs: "250" → 250', 'fuseLen: 5 → 1000', 'breakerCount: 1000000000 → 100', 'ui: [1] → {}']) assert.ok(r.warnings[0].includes(part), `${part} in ${r.warnings[0]}`);
+        assert.deepEqual(r.controls, { memo: true, memoMaxEntries: '3000', persistDbMaxMB: '1', streamingThrottleMs: '250' });
+    } finally {
+        await p.close();
+    }
+    assert.deepEqual(p.errors, []);
+});
+
+test('"Measure on this chat": one at a time; the figures are this chat\'s only (another chat drops them, an empty chat says so, a switch during a run keeps nothing)', async ({ each }) => {
+    const r = (await each('measureChats', null, { variants: ['current'] })).current;
+    assert.equal(r.busySlash, 'A measurement is already running.');
+    assert.deepEqual(r.first.toasts.map(x => x.replace(/ \(\d+ messages\).*/, '')), ['info: Measuring...', 'info: A measurement is already running.', 'success: This chat']);
+    assert.match(r.first.shown, /^This chat \(6 messages\)/);
+    assert.equal(r.otherChat, '', 'another chat: the previous chat\'s figures are gone');
+    assert.deepEqual(r.empty, { toasts: ['info: Measuring...', 'info: Nothing to measure: the chat is empty.'], shown: '' });
+    assert.deepEqual(r.switched, { toasts: ['info: Measuring...', 'info: Another chat opened during the measurement: nothing was kept.'], shown: '' });
+});
+
+test('a second click while a panel action runs does nothing: one clearing of the saved results, one lint fix popup', async ({ each }) => {
+    const r = (await each('busyActions', null, { variants: ['current'] })).current;
+    assert.deepEqual(r, { removals: 1, fixFound: true, popups: 1 });
+});
+
+test('copying works without the async clipboard API (plain HTTP) and when the API refuses; it says so when nothing can copy', async ({ each }) => {
+    const r = (await each('copyFallback', null, { variants: ['current'] })).current;
+    assert.match(r.http.copied ?? '', /^Regex Perf Kit report/);
+    assert.deepEqual(r.http.toasts, ['success: Report copied to the clipboard.']);
+    assert.match(r.refused.copied ?? '', /^Rank,Script,Runs/);
+    assert.deepEqual(r.refused.toasts, ['success: Report copied to the clipboard.']);
+    assert.deepEqual(r.failed, { copied: null, toasts: ['warning: Could not copy — use the /regexperf command to see the report in a popup.'] });
+    assert.equal(r.fieldsLeft, 0, 'the hidden field is removed');
+});
+
+test('a pointer down on the table holds its redraws: the row under the finger stays its script until the pointer lets go', async ({ each }) => {
+    const r = (await each('tableHold', null, { variants: ['current'] })).current;
+    assert.equal(r.before, 'A');
+    assert.deepEqual(r.held, { top: 'A', sameRow: true, summaryRuns: '441' }, 'the table waits; the summary does not');
+    assert.equal(r.after, 'B', 'drawn once the pointer let go');
+});
+
+test('touch screens: the row actions are at least 24 px, and the Limits rows stay inside a 290 px drawer', async ({ open }) => {
+    const p = await open('current');
+    try {
+        await p.page.setViewport({ width: 390, height: 800, isMobile: true, hasTouch: true }); // reloads the page
+        await p.page.waitForFunction('window.__ready === true', { timeout: 20000 });
+        const r = await p.run('touchLayout');
+        assert.equal(r.coarse, true, 'the page reports a touch screen');
+        assert.ok(r.icons.length >= 2 && r.icons.every(([w, h]) => w >= 24 && h >= 24), JSON.stringify(r.icons));
+        assert.ok(r.overflow <= 0, `the Limits rows reach ${r.overflow} px past their box`);
+    } finally {
+        await p.close();
+    }
+    assert.deepEqual(p.errors, []);
+});

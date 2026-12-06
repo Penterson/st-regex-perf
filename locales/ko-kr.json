@@ -262,5 +262,17 @@
     "The regex stage is under 2% of the renders here: ②③④ have little to save, so the profiler times 1 run in 64. What helps more is under \"What SillyTavern's own settings can do\".": "여기서는 정규식 단계가 렌더링의 2% 미만: ②③④가 아낄 것이 거의 없어 프로파일러는 64회 중 1회만 측정. 더 도움이 되는 것은 \"설정만으로 할 수 있는 것\" 항목에.",
     "opening this chat rendered for ${0} ms": "이 채팅을 열 때 렌더링에 ${0} ms",
     "Display renders timed: ${0}, ${1} ms: regex ${2}%, markdown ${3}%, sanitizing ${4}%, this extension's own lookups ${5}%": "표시 렌더링 ${0}회 측정, 총 ${1} ms: 정규식 ${2}%, 마크다운 ${3}%, 정화 ${4}%, 이 확장의 캐시 조회 ${5}%",
-    "cache lookups": "캐시 조회"
+    "cache lookups": "캐시 조회",
+    "Regex Perf Kit stopped after ${0} internal errors: SillyTavern runs as without it until the page is reloaded. The console has the details.": "내부 오류 ${0}건으로 Regex Perf Kit 기능 중지: 새로고침 전까지 ST 기본 동작 유지. 자세한 내용은 콘솔 확인",
+    "⚠ Stopped after ${0} internal errors: SillyTavern runs as without this extension until the page is reloaded. First: ${1}: ${2}": "⚠ 내부 오류 ${0}건으로 기능 중지: 새로고침 전까지 ST 기본 동작 유지. 첫 오류: ${1}: ${2}",
+    "⚠ Internal errors: ${0}, each handled as SillyTavern alone would. First: ${1}: ${2}": "⚠ 내부 오류 ${0}건: 매번 ST 기본 처리로 대체. 첫 오류: ${1}: ${2}",
+    "A regex run": "정규식 실행",
+    "Linking a script to the regex engine": "스크립트와 정규식 엔진 연결",
+    "The paragraph cache": "④ 문단 캐시",
+    "Timing a render": "렌더링 시간 측정",
+    "Serving a stored result": "저장된 결과 제공",
+    "The step after the regex scripts": "정규식 다음 단계",
+    "Storing a rendered message": "렌더링 결과 저장",
+    "A measurement is already running.": "이미 측정 진행 중",
+    "Another chat opened during the measurement: nothing was kept.": "측정 중 다른 채팅이 열려 결과 폐기"
 }

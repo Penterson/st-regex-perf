@@ -2519,3 +2519,231 @@ export async function persistDeleted(h) {
         usage: { dbRows: p.dbRows, dbBytes: p.dbBytes, scanRows: all.length, scanBytes: all.reduce((a, r) => a + r.n, 0) },
     };
 }
+
+// ---- 0.5.7 ----
+
+/** Waits until cond() holds (or ms pass); whether it held. */
+async function until(cond, ms = 3000) {
+    const end = performance.now() + ms;
+    while (!cond()) {
+        if (performance.now() > end) return false;
+        await sleep(5);
+    }
+    return true;
+}
+
+/**
+ * The fail-safe. mode 'context': SillyTavern's getContext() throws, so the extension can neither link its wrappers
+ * nor serve a stored result; every message renders as SillyTavern alone renders it, the errors are counted, and after
+ * 20 of them the extension steps aside (the engine gets its own RegExps). mode 'replace': only the name macros' values
+ * cannot be read, which a {{user}} script's run asks for before its replace; each run falls back to SillyTavern's own.
+ * console.error is held for the run: the fail-safe logs its first error there, which the runner counts as a failure.
+ */
+export async function faultSafety(h, { mode }) {
+    if (mode === 'replace') applyProfile(h, { persist: false, htmlMemo: false }); // the hook does not read the values first
+    await useScripts(h, [
+        script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true }),
+        script({ scriptName: 'Greet', findRegex: '/<n>(.+?)<\\/n>/g', replaceString: 'Hi {{user}}: $1', markdownOnly: true }),
+    ]);
+    h.st.setState({ chat: Array.from({ length: 10 }, (_, i) => msg(`${i} **bold** <n>x${i}</n>`)) });
+    const getContext = SillyTavern.getContext;
+    const consoleError = console.error;
+    const errors = [];
+    const outs = [];
+    try {
+        console.error = (...args) => { errors.push(args.map(String).join(' ')); };
+        SillyTavern.getContext = mode === 'context'
+            ? () => { throw new Error('probe: getContext'); }
+            : () => {
+                const c = getContext();
+                return { ...c, substituteParams: (text, ...rest) => { if (String(text).includes('\u0000')) throw new Error('probe: static values'); return c.substituteParams(text, ...rest); } };
+            };
+        for (let i = 0; i < h.st.chat.length; i++) outs.push(h.st.messageFormatting(h.st.chat[i].mes, 'Char', false, false, i));
+    } finally {
+        SillyTavern.getContext = getContext;
+        console.error = consoleError;
+    }
+    const json = h.commands.regexperf ? JSON.parse(await h.commands.regexperf.callback({}, 'json')) : null;
+    const after = h.engine.RegexProvider.instance.get('/plain/g');
+    return {
+        outs,
+        faults: json?.faults ?? null,
+        errors: errors.filter(e => e.startsWith('[RegexPerf]')).length,
+        engineGets: after?.constructor?.name ?? null,
+        warning: [...panel(true)?.querySelectorAll('#rpk_summary .rpk-warn') ?? []].map(e => e.textContent).find(text => /internal errors/i.test(text)) ?? null,
+        toasts: h.toasts.filter(([k]) => k === 'error').map(([, m]) => m),
+    };
+}
+
+/** The settings as the extension holds them after loading, its repair warning, and what the panel's controls show. */
+export async function settingsState(h) {
+    const root = panel();
+    return {
+        settings: { ...h.extension_settings.regex_perf_kit },
+        warnings: h.warnings.filter(w => w.includes('saved settings repaired')),
+        controls: root ? { memo: root.querySelector('#rpk_memo').checked, memoMaxEntries: root.querySelector('#rpk_memoMaxEntries').value, persistDbMaxMB: root.querySelector('#rpk_persistDbMaxMB').value, streamingThrottleMs: root.querySelector('#rpk_streamingThrottleMs').value } : null,
+    };
+}
+
+/**
+ * "Measure on this chat" and its chat: a second click while one runs is turned away, so is /regexperf measure; another
+ * chat drops the figures ("This chat" would show the previous chat's), an empty chat says so, and a chat switch while
+ * a measurement runs keeps nothing.
+ */
+export async function measureChats(h) {
+    await useScripts(h, [script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true })]);
+    const root = panel();
+    const button = root?.querySelector('#rpk_measure');
+    if (!button) return null;
+    const base = h.st.chatId;
+    const result = () => root.querySelector('#rpk_measure_result').textContent;
+    const toastsSince = (n) => h.toasts.slice(n).map(([k, m]) => `${k}: ${m}`);
+    const open = async (chatId, chat) => {
+        h.st.setState({ chatId, chat });
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    };
+    const out = {};
+    await open(base, Array.from({ length: 6 }, (_, i) => msg(`${i} **b**`)));
+    let n = h.toasts.length;
+    button.click();
+    button.click(); // within the "Measuring..." toast's delay
+    out.busySlash = await h.commands.regexperf.callback({}, 'measure');
+    await until(() => !root.classList.contains('rpk-measuring'));
+    out.first = { toasts: toastsSince(n), shown: result() };
+    await open('other-' + base, [msg('x')]);
+    out.otherChat = panel(true).querySelector('#rpk_measure_result').textContent;
+    await open('empty-' + base, []);
+    n = h.toasts.length;
+    button.click();
+    await until(() => !root.classList.contains('rpk-measuring'));
+    out.empty = { toasts: toastsSince(n), shown: result() };
+    await useScripts(h, [script({ scriptName: 'Slow macro', findRegex: '/@/g', replaceString: '{{slow}}', markdownOnly: true })]); // 2 ms a match
+    await open(base, Array.from({ length: 10 }, (_, i) => msg(`${i} ${'@'.repeat(10)}`)));
+    n = h.toasts.length;
+    // without scheduler.yield() the measurement yields through timers, so this scenario's own timer gets a turn inside
+    // it (with it, Chrome runs the continuation first, as the user's input would be)
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true });
+    try {
+        button.click();
+        await sleep(80); // inside the measurement (two passes of 200 ms)
+        await open('switched-' + base, [msg('y')]);
+        await until(() => !root.classList.contains('rpk-measuring'));
+    } finally {
+        delete globalThis.scheduler;
+    }
+    out.switched = { toasts: toastsSince(n), shown: panel(true).querySelector('#rpk_measure_result').textContent };
+    return out;
+}
+
+/** A second click while a panel action runs does nothing: one clearing of the saved results, one lint fix popup. */
+export async function busyActions(h) {
+    applyProfile(h, { persist: true });
+    await useScripts(h, [script({ scriptName: 'NoG', findRegex: '/x/', replaceString: 'y', markdownOnly: true })]);
+    h.st.setState({ chat: [msg('x x x x')] });
+    h.st.messageFormatting(h.st.chat[0].mes, 'Char', false, false, 0); // a ⑤ row to clear
+    for (let i = 0; i < 4; i++) h.engine.getRegexedString(`x x x ${i}`, P.AI, { isMarkdown: true }); // "missing g": it matched again 3+ times
+    await settle(h);
+    const root = panel(true);
+    if (!root) return null;
+    const n = h.toasts.length;
+    const clear = root.querySelector('#rpk_clear_persist');
+    clear.click();
+    clear.click();
+    await until(() => h.toasts.length > n);
+    await sleep(50);
+    const removals = h.toasts.slice(n).filter(([, m]) => m.startsWith('Removed')).length;
+    const fix = panel(true).querySelector('#rpk_lint_list .rpk-fix');
+    const popups = h.popups.length;
+    fix?.click();
+    fix?.click();
+    await sleep(100);
+    return { removals, fixFound: !!fix, popups: h.popups.length - popups };
+}
+
+/**
+ * Copying without the async clipboard API (a page over plain HTTP), with an API that refuses (a page without focus),
+ * and with neither: a hidden text field and execCommand('copy'), removed afterwards.
+ */
+export async function copyFallback(h) {
+    await useScripts(h, [script({ scriptName: 'R', findRegex: '/r/g', replaceString: 'R' })]);
+    h.engine.getRegexedString('r', P.AI);
+    const root = panel(true);
+    if (!root) return null;
+    const execCommand = document.execCommand;
+    let copied = null;
+    let works = true;
+    document.execCommand = function (command) {
+        if (command !== 'copy') return execCommand.apply(this, arguments);
+        if (!works) return false;
+        copied = document.activeElement?.value ?? null;
+        return true;
+    };
+    const click = async (id) => {
+        copied = null;
+        const n = h.toasts.length;
+        root.querySelector('#' + id).click();
+        await sleep(20);
+        return { copied: copied?.split('\n')[0] ?? null, toasts: h.toasts.slice(n).map(([k, m]) => `${k}: ${m}`) };
+    };
+    const out = {};
+    try {
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+        out.http = await click('rpk_copy');
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) }, configurable: true });
+        out.refused = await click('rpk_copy_csv');
+        works = false;
+        out.failed = await click('rpk_copy');
+        out.fieldsLeft = document.querySelectorAll('body > textarea').length;
+    } finally {
+        document.execCommand = execCommand;
+        delete navigator.clipboard;
+    }
+    return out;
+}
+
+/**
+ * A pointer down on the table holds its redraws: the row under the finger stays the script it was, even when a
+ * refresh would sort another one there; the table is drawn once the pointer lets go.
+ */
+export async function tableHold(h) {
+    await useScripts(h, [script({ scriptName: 'A', findRegex: '/a/g', replaceString: 'A' }), script({ scriptName: 'B', findRegex: '/c/g', replaceString: 'C' })]);
+    const heavy = (ch, n, tag = '') => { for (let i = 0; i < n; i++) h.engine.getRegexedString(ch.repeat(3000) + tag + i, P.AI); }; // inputs all differ: no ③ hit
+    heavy('a', 40);
+    heavy('c', 1, 'first');
+    const root = panel(true);
+    if (!root) return null;
+    const tbody = root.querySelector('#rpk_table tbody');
+    const top = () => tbody.querySelector('tr .rpk-col-name')?.firstChild.textContent.trim();
+    const first = tbody.querySelector('tr');
+    const before = top();
+    first.querySelector('td').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    heavy('c', 400); // B becomes the slowest
+    root.querySelector('#rpk_refresh').click();
+    const held = { top: top(), sameRow: tbody.querySelector('tr') === first, summaryRuns: root.querySelector('#rpk_summary [data-k="runs"]')?.textContent };
+    document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    await sleep(250);
+    return { before, held, after: top() };
+}
+
+/** The panel at a phone's width with a touch screen: the row actions' size and the Limits rows inside their box. */
+export async function touchLayout(h) {
+    await useScripts(h, [script({ scriptName: 'Status card', findRegex: '/<status>([\\s\\S]*?)<\\/status>/g', replaceString: '$1', markdownOnly: true })]);
+    for (let i = 0; i < 5; i++) h.engine.getRegexedString(`<status>${i}</status>`, P.AI, { isMarkdown: true });
+    const root = panel(true);
+    if (!root) return null;
+    const link = document.createElement('link'); // the extension's stylesheet (the harness loads it for screenshots only)
+    link.rel = 'stylesheet';
+    link.href = `/scripts/extensions/third-party/${h.variant}/style.css`;
+    await new Promise(resolve => { link.onload = link.onerror = resolve; document.head.append(link); });
+    for (const d of root.querySelectorAll('details')) d.open = true;
+    root.parentElement.style.width = '290px';
+    await sleep(50);
+    const limits = root.querySelector('.rpk-limits');
+    const right = limits.getBoundingClientRect().right;
+    const icons = [...root.querySelectorAll('#rpk_table .rpk-act > span:not(.rpk-row-ms)')].map(el => { const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; });
+    return {
+        coarse: matchMedia('(pointer: coarse)').matches,
+        icons,
+        overflow: Math.max(...[...limits.querySelectorAll('.rpk-grid > label')].map(l => Math.round(l.getBoundingClientRect().right - right))),
+    };
+}

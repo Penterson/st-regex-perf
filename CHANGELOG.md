@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.7 — 2026-12-06
+
+Why this release: the second stage of the review, on what happens when something goes wrong (an exception in the extension, damaged settings, a second click, a chat switch during a measurement, a page served over plain HTTP) and on touch screens.
+
+### Fixes
+
+- A fail-safe around every place this extension runs inside SillyTavern's work: the patched `RegexProvider.get()`, each regex run, the three MessageFormatter hooks, and the wrapped markdown converter and sanitizer. SillyTavern calls them without a try/catch, so an exception there stopped a message from rendering, a user's message from being sent or a reply from being saved (the regex engine runs on all three). Such an error now falls back to what SillyTavern does alone: its own RegExp, its own replace (SillyTavern's replacer is never called twice, so a `{{setvar}}` in a replacement does not run twice), the message as it came, the conversion or sanitizing done whole. ⑨ and ⑤ store nothing of a pass that hit an error. The first error goes to the console; the panel and the report count them, with the first; after 20 the extension steps aside until the page is reloaded (the engine gets its own RegExps, the hooks pass messages through), with one toast.
+- Saved settings are repaired when the extension loads: a value of the wrong kind gets its default, a number is held to its range (the Limits fields already did this for typed values). A `null` cache limit emptied ③ at every store, and a ⑤ limit of 0 deleted every saved result. The repairs are listed once in the console.
+- "Measure on this chat" belongs to its chat: another chat drops the figures (the panel kept saying "This chat (480 messages)" about the previous one), an empty chat says there is nothing to measure instead of showing the last result again, and a measurement during which another chat opened keeps nothing. One measurement runs at a time, whatever asked for it: a second click within the "Measuring..." toast's 20 ms started another one and showed the previous result as its own, and `/regexperf measure` and the automatic measurement now wait their turn too.
+- A second click on "Clear saved results", a lint fix or a row's power button while the first is still working does nothing (it gave a second toast "Removed 0", a second confirmation popup). These controls and the measure buttons dim while they work.
+- Copying works on a page served over plain HTTP (SillyTavern opened by its LAN address from a phone has no `navigator.clipboard`) and when the clipboard API refuses: a hidden text field and `execCommand('copy')`, as SillyTavern's own copy does.
+- A pointer down on the table holds its redraws until it lets go: the 0.5 s refresh re-sorts the rows by time, so a tap that spanned a refresh could land on another script's row and turn that script off.
+- ③ and ⑥ with name macros: a `substituteParams()` that threw once left the name values unset, and every later pass with the same names failed as well.
+
+### Touch screens and narrow drawers
+
+- On touch screens the row's buttons, the badges next to a name and the lint's pencil are 28 px targets (the icons were 16 by 17 px), and the row's buttons show without hovering; hover highlights apply only where a pointer can hover.
+- The Limits rows fit a drawer narrower than their 300 px column (they ran up to 24 px past it at 290 px), and the table's title and name filter wrap on a narrow drawer.
+
+### Code
+
+- One table of settings (`SETTINGS`: default, kind and range, checkbox id, what it needs from SillyTavern) replaces the list of defaults, the checkbox map and the range map; the load-time repair, "Reset settings" and the panel's controls use it, and one function (`afterChange`) does what a changed setting does beyond its value, set by hand or by "Reset settings".
+
+### Tests
+
+- 8 cases (121): the fail-safe with `getContext()` throwing and with a run whose preparation throws (both compared with SillyTavern alone), the settings repair, measurements and their chat, busy controls, copying without the clipboard API, the table hold, and the touch sizes. Each fails on 0.5.6.
+
 ## 0.5.6 — 2026-12-06
 
 Why this release: a performance review of 0.5.5 found the panel and the Regex list's cost chips working while nobody could see them, and "Measure on this chat" yielding by a count of messages instead of by time. The figures below are from headless Chrome in the test harness, before the change.

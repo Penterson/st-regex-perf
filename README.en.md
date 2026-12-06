@@ -87,6 +87,8 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
 ### Measuring
 
 - **Measure on this chat** re-renders the current chat once with the features off and once on, and shows the time actually saved. It pauses every 12 ms or so of rendering to let the browser handle input and paint, so the page stays usable even through heavy messages; the measurement does not show up in the stats, and ⑤ and ⑨ store nothing for the messages it renders.
+- One measurement runs at a time, whatever asked for it (the button, a row's stopwatch, `/regexperf measure`, the automatic one): the measure buttons dim while it runs, and another click says so.
+- The result shows in the chat it measured only: another chat drops it, an empty chat says there is nothing to measure, and a measurement during which another chat opened keeps nothing.
 - Under the result (and in the text report) it lists the 5 slowest messages with the features off (index, length, ms) and gives a **verdict**:
   - the stage shares of the render with the features off;
   - how the number of messages taking more than a frame (16.7 ms) on their own changed;
@@ -103,6 +105,8 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
 - Scripts whose **Literal** column says "none" get no benefit from ② and always run (unless the minimum length alone rules a message out). `"a" & "b"` means both must be present, `"a" | "b"` any one of them; hover a cell for the shortest possible match and, when there is no literal, the reason (only classes, every literal optional, a branch without one, ...).
 - The table lists only patterns that ran or were skipped at least once, and at most 60 of them (the filter applies first). In a narrow panel (phones) no column is hidden: the table scrolls sideways, and the Script column sticks to the left.
 - Click a row to open the script in SillyTavern's regex editor. The power button at the end of the row turns the script off (saved through the regex engine, so the Regex drawer may stay closed). The stopwatch button re-renders this chat without that one script and shows the time it costs (ms) inline in the row (measured with ③, ⑤ and ⑨ off; it does not show up in the stats). Patterns that are not scripts have none of these.
+- While a pointer is down on the table it is not redrawn: the 0.5 s refresh re-sorts the rows, and the row under your finger stays the script it was.
+- On touch screens the row's buttons, the badges next to a name and the lint's pencil become 28 px targets, and the row's buttons show without hovering.
 
 ### Badges next to a name
 
@@ -121,13 +125,14 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
 
 ### Reports and commands
 
-- `/regexperf` shows the report in a popup. `/regexperf text` returns it as text. `/regexperf json` and `/regexperf csv` return data (JSON: the whole report, CSV: the table). The panel's JSON and CSV buttons copy the same to the clipboard.
+- `/regexperf` shows the report in a popup. `/regexperf text` returns it as text. `/regexperf json` and `/regexperf csv` return data (JSON: the whole report, CSV: the table). The panel's JSON and CSV buttons copy the same to the clipboard. Copying works on a page opened over plain HTTP too (SillyTavern on a PC opened by its LAN address from a phone, say).
 - `/regexperf reset` resets the stats. `/regexperf measure` runs "Measure on this chat". `/regexperf off <script name>` turns a script off (exact name, else the only one containing it); another script sharing its find pattern stays on.
 - With **Show each script's cost in the Regex extension's list** (Limits, on by default) a chip after each script name in SillyTavern's own Regex drawer shows its total ms, share of all regex time and the marks of the table, so cost is visible while you reorder and toggle scripts. The chips are updated only while the list is on screen: with the Regex drawer closed they cost nothing.
 
 ### Limits and settings
 
 - **Limits** holds the size limits of ③, ⑤ and ⑨, the compromise interval, ⑦'s and ⑧'s thresholds, and the switches for the lint and the Regex list's cost chips.
+- A saved setting of the wrong kind or out of range (a hand-edited settings file, say) is repaired when the extension loads: the default, or the nearest value in range. The repairs are listed once in the console.
 - "③ Key the cache by a hash of the input" (off by default) keeps a 64-bit hash instead of each input, about halving the memory; the cost is hashing every input, and two inputs of the same length and hash (once in billions with 64 bits) would share a result.
 - The line above Limits shows ③'s and ⑨'s usage and ⑤'s (messages stored for this chat; size of all chats against the limit).
 - **Reset settings** turns every feature and limit back to its default. Whether the Limits, legend and tips sections are open is remembered.
@@ -167,6 +172,7 @@ No SillyTavern core file is modified.
 ## Caveats
 
 - This extension runs arbitrary JS. All of it is in `index.js`; read it before installing. Nothing is sent anywhere.
+- An error in this extension's code does not stop a message from being shown, sent or saved: that step is done as SillyTavern does it alone, and the panel's summary and the report show the count and the first error (the console has the first one too). At 20 errors the extension steps aside until the page is reloaded (the regex engine and the display pipeline run without it), with a toast.
 - ⑤ writes the results kept in memory 200 ms later and once more when the tab is hidden or closed; a tab killed at that very moment can lose the last few, which are computed again next time. It stores in the browser's IndexedDB (site data of this SillyTavern address): chat files do not grow, and nothing is shared with another browser or device. "Clear saved results (this chat)" removes this chat's rows and what older versions wrote into the chat file. Deleting a chat, a group chat or a character in SillyTavern deletes its rows too; the rows of a renamed chat stay until the size limit pushes them out.
 - ⑤ and ⑨ do not store a message that a script using `{{random}}`, `{{time}}`, `{{getvar}}` and the like **matched** (its value may differ per render, so it is computed every time). Script changes, name, persona and group changes, message depth (min/max depth) and the markdown-related User Settings are picked up automatically.
 - The HTML ⑨ stores includes what other extensions' **AFTER_REGEX hooks** and **BEFORE_REGEX hooks of a later order** did to that message; on a hit those hooks, and an AFTER_MARKDOWN hook of order 0 registered before this one, see the three-character placeholder (hooks after AFTER_MARKDOWN run again). After turning such an extension on or off, toggle ⑨ off and on once (which clears the memory cache) or press "Clear saved results".
