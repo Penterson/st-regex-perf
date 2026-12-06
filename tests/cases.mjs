@@ -1204,7 +1204,7 @@ test('the summary and the report tell ⑨ HTML cache and ⑤ saved results apart
 test('text that ends up in the panel\'s HTML is escaped: the name filter, a translated tooltip with a double quote', async ({ each }) => {
     const r = (await each('panelEscapes', null, { variants: ['current'] })).current;
     assert.equal(r.offTitle, 'Turn "this" script off');
-    assert.deepEqual(r.offAttributes, ['class', 'title']);
+    assert.deepEqual(r.offAttributes, ['class', 'role', 'tabindex', 'title']);
     assert.equal(r.injected, false);
     assert.equal(r.empty, 'No script name contains "<b id=rpk_probe>".');
 });
@@ -1249,6 +1249,7 @@ test('fail-safe: with getContext() throwing, every message renders as in SillyTa
     assert.equal(r.current.errors, 2, 'the first error and the step aside are logged, nothing more');
     assert.match(r.current.warning ?? '', /^⚠ Stopped after 20 internal errors: SillyTavern runs as without this extension until the page is reloaded\. First: /);
     assert.equal(r.current.toasts.length, 1, 'one toast when it steps aside');
+    assert.equal(r.current.head, '⚠ Stopped after internal errors', 'the drawer title says so with the panel collapsed');
 });
 
 test('fail-safe: a run whose own preparation throws falls back to SillyTavern\'s replace', async ({ each }) => {
@@ -1258,6 +1259,7 @@ test('fail-safe: a run whose own preparation throws falls back to SillyTavern\'s
     assert.equal(r.current.engineGets, 'PerfRegExp');
     assert.equal(r.current.errors, 1, 'the first error is logged');
     assert.equal(r.current.warning, '⚠ Internal errors: 10, each handled as SillyTavern alone would. First: A regex run: probe: static values');
+    assert.equal(r.current.head, '⚠ Internal errors: 10');
 });
 
 test('saved settings of the wrong kind or out of range are repaired when the extension loads; the panel shows the repaired values', async ({ open }) => {
@@ -1278,7 +1280,7 @@ test('saved settings of the wrong kind or out of range are repaired when the ext
 test('"Measure on this chat": one at a time; the figures are this chat\'s only (another chat drops them, an empty chat says so, a switch during a run keeps nothing)', async ({ each }) => {
     const r = (await each('measureChats', null, { variants: ['current'] })).current;
     assert.equal(r.busySlash, 'A measurement is already running.');
-    assert.deepEqual(r.first.toasts.map(x => x.replace(/ \(\d+ messages\).*/, '')), ['info: Measuring...', 'info: A measurement is already running.', 'success: This chat']);
+    assert.deepEqual(r.first.toasts.map(x => x.replace(/ \(\d+ messages\).*/, '')), ['info: Measuring...', 'success: This chat']);
     assert.match(r.first.shown, /^This chat \(6 messages\)/);
     assert.equal(r.otherChat, '', 'another chat: the previous chat\'s figures are gone');
     assert.deepEqual(r.empty, { toasts: ['info: Measuring...', 'info: Nothing to measure: the chat is empty.'], shown: '' });
@@ -1316,6 +1318,76 @@ test('touch screens: the row actions are at least 24 px, and the Limits rows sta
         assert.equal(r.coarse, true, 'the page reports a touch screen');
         assert.ok(r.icons.length >= 2 && r.icons.every(([w, h]) => w >= 24 && h >= 24), JSON.stringify(r.icons));
         assert.ok(r.overflow <= 0, `the Limits rows reach ${r.overflow} px past their box`);
+    } finally {
+        await p.close();
+    }
+    assert.deepEqual(p.errors, []);
+});
+
+// ---- 0.6.0 ----
+
+test('the options of a feature that is off are dimmed with a note naming it, and keep their own setting', async ({ each }) => {
+    const r = (await each('subOptions', null, { variants: ['current'] })).current;
+    const none = { rpk_profilerSampling: null, rpk_memoStatic: null, rpk_stream_throttle: null, rpk_streamingIncremental: null, rpk_fastPathStatic: null };
+    assert.deepEqual(r.start, { ...none, rpk_streamingIncremental: '(compromise off)' }, 'the compromise is off by default');
+    assert.deepEqual(r.off, { ...none, rpk_memoStatic: '(③ off)', rpk_stream_throttle: '(④ off)', rpk_streamingIncremental: '(compromise off)' });
+    assert.deepEqual(r.compromiseOn, { ...none, rpk_memoStatic: '(③ off)', rpk_stream_throttle: '(④ off)', rpk_streamingIncremental: '(④ off)' }, 'the nearest feature that is off');
+    assert.deepEqual(r.on, none);
+    assert.deepEqual(r.kept, { memoStatic: true, streamingIncremental: true });
+});
+
+test('"Measure on this chat": the button shows the progress and stops the measurement when clicked again; the stats stay', async ({ each }) => {
+    const r = (await each('measureCancel', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.idle, { button: 'Measure on this chat', head: '' });
+    assert.match(r.during.button, /^Measuring \d+% \(click to cancel\)$/);
+    assert.match(r.during.head, /^Measuring \d+%$/, 'the drawer title shows it too');
+    assert.equal(r.stopping, 'Cancelling...');
+    assert.deepEqual(r.after, { button: 'Measure on this chat', head: '', toasts: ['info: Measuring...', 'info: Measurement cancelled.'], shown: '', measured: null, statsUnchanged: true });
+});
+
+test('a mark explains itself when clicked instead of opening the script; marks, icons and sortable titles are keyboard interactables', async ({ each }) => {
+    const r = (await each('markHelp', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.toasts, ['info: ' + r.title]);
+    assert.match(r.title, /^Exponential backtracking: nested quantifier/);
+    assert.deepEqual(r.keyboard, { badge: true, icons: true, headers: true });
+    assert.equal(r.unsorted, 'none');
+    assert.deepEqual(r.sorted, ['descending', 'none']);
+    assert.equal(r.headerToasts, 0, 'with a mouse, the title stays a tooltip');
+});
+
+test('⚡ to a message that is not on screen says so; to one that is, scrolls, marks it for a moment and says where', async ({ each }) => {
+    const r = (await each('spikeJump', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.missing, ['info: Message #1 is not on screen: it was not loaded ("# Messages to Load") or has been deleted.']);
+    assert.equal(r.shown.scrolled, '1');
+    assert.equal(r.shown.flash, true);
+    assert.equal(r.shown.toasts.length, 1);
+    assert.match(r.shown.toasts[0], /^info: Scrolled to message #1: its newest spike took [\d.]+ ms on 31 characters\.$/);
+    assert.equal(r.shown.flashAfter, false, 'the mark goes after a moment');
+});
+
+test('"Reset settings" asks first: declined, nothing changes; accepted, the defaults are back', async ({ each }) => {
+    const r = (await each('resetConfirm', null, { variants: ['current'] })).current;
+    assert.equal(r.asked, 1);
+    assert.match(r.question, /Turn every feature and limit back to its default\?/);
+    assert.equal(r.declined, false);
+    assert.equal(r.accepted, true);
+});
+
+test('the table shows 60 rows at most and says how many there are; the name filter reaches the others', async ({ each }) => {
+    const r = (await each('tableMore', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.all, { rows: 60, more: 'Showing 60 of 70 scripts: the name filter finds the others.' });
+    assert.deepEqual(r.filtered, { rows: 11, more: '' });
+});
+
+test('on a touch screen a sortable column title explains itself when tapped', async ({ open }) => {
+    const p = await open('current');
+    try {
+        await p.page.setViewport({ width: 390, height: 800, isMobile: true, hasTouch: true }); // reloads the page
+        await p.page.waitForFunction('window.__ready === true', { timeout: 20000 });
+        const r = await p.run('touchHelp');
+        assert.equal(r.hoverNone, true, 'the page reports a pointer that cannot hover');
+        assert.deepEqual(r.toasts, ['info: ' + r.title]);
+        assert.equal(r.sorted, 'descending', 'and the column is sorted');
     } finally {
         await p.close();
     }

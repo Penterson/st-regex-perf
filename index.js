@@ -30,34 +30,35 @@ const MB = 1048576;
 
 /**
  * Every setting in one table: its default, its kind (a switch, or a whole number held to [min, max]), its checkbox
- * where that is not #rpk_<key>, and what it needs from SillyTavern ('hooks': the MessageFormatter hooks, 'markdown':
- * their AFTER_MARKDOWN stage; without it the checkbox is disabled). Saved settings are repaired against it when the
- * extension loads, "Reset settings" restores it, and the panel's controls are bound from it.
+ * where that is not #rpk_<key>, what it needs from SillyTavern ('hooks': the MessageFormatter hooks, 'markdown':
+ * their AFTER_MARKDOWN stage; without it the checkbox is disabled) and the feature it is an option of (under: its
+ * checkbox is dimmed while that one is off). Saved settings are repaired against it when the extension loads,
+ * "Reset settings" restores it, and the panel's controls are bound from it.
  */
 const SETTINGS = {
     profiler: { def: true }, // ①
-    profilerSampling: { def: deviceMemory > 0 && deviceMemory <= 4 }, // ① past 1000 runs of a script, time 1 in 8
-    timeReplacer: { def: true }, // ① the Replacer column
-    adaptive: { def: true, needs: 'markdown' }, // ① time 1 run in 64 once regex is a negligible share of the render
+    profilerSampling: { def: deviceMemory > 0 && deviceMemory <= 4, under: 'profiler' }, // ① past 1000 runs of a script, time 1 in 8
+    timeReplacer: { def: true, under: 'profiler' }, // ① the Replacer column
+    adaptive: { def: true, needs: 'markdown', under: 'profiler' }, // ① time 1 run in 64 once regex is a negligible share of the render
     frameStats: { def: false }, // ① stutter counters (late frames, long tasks)
     prefilter: { def: true }, // ②
     memo: { def: true }, // ③
-    memoStatic: { def: true, needs: 'hooks' }, // ③ also scripts whose only macros are {{user}} {{char}} {{persona}} {{group}}
-    memoPostHoc: { def: true }, // ③ also inputs with macro syntax outside the matched text
+    memoStatic: { def: true, needs: 'hooks', under: 'memo' }, // ③ also scripts whose only macros are {{user}} {{char}} {{persona}} {{group}}
+    memoPostHoc: { def: true, under: 'memo' }, // ③ also inputs with macro syntax outside the matched text
     memoHashKeys: { def: false }, // ③ keyed by hash64(input) + length instead of the input
     memoMaxEntries: { def: 3000, min: 0, max: 1e6 },
     memoMaxLen: { def: 20000, min: 0, max: 1e7 },
     memoMaxMB: { def: byMemory(16, 32, 64), min: 0, max: 4096 },
     streamingSkip: { def: true, id: 'rpk_streaming' }, // ④
-    streamingThrottle: { def: false, id: 'rpk_stream_throttle', needs: 'hooks' }, // ④ compromise mode
+    streamingThrottle: { def: false, id: 'rpk_stream_throttle', needs: 'hooks', under: 'streamingSkip' }, // ④ compromise mode
     streamingThrottleMs: { def: 500, min: 50, max: 60000 },
-    streamingIncremental: { def: true, needs: 'hooks' }, // ④ compromise: line-local scripts run on the new lines only
-    streamingParagraphCache: { def: true, needs: 'markdown' }, // ④ compromise: markdown and sanitizing on the last paragraph only
+    streamingIncremental: { def: true, needs: 'hooks', under: 'streamingThrottle' }, // ④ compromise: line-local scripts run on the new lines only
+    streamingParagraphCache: { def: true, needs: 'markdown', under: 'streamingThrottle' }, // ④ compromise: markdown and sanitizing on the last paragraph only
     persist: { def: true, needs: 'hooks' }, // ⑤
     persistMaxLen: { def: 60000, min: 0, max: 1e8 },
     persistDbMaxMB: { def: 64, min: 1, max: 4096 }, // ⑤ all chats together
     fastPath: { def: true }, // ⑥
-    fastPathStatic: { def: true, needs: 'hooks' }, // ⑥ also replacements whose only macros are the static ones
+    fastPathStatic: { def: true, needs: 'hooks', under: 'fastPath' }, // ⑥ also replacements whose only macros are the static ones
     fuse: { def: false }, // ⑦ changes the result: off by default
     fuseLen: { def: 20000, min: 1000, max: 1e7 },
     breaker: { def: false }, // ⑧
@@ -2372,7 +2373,9 @@ const spikeMes = (sp) => (sp.messageId != null ? ` (#${sp.messageId})` : '');
 const fastText = (n) => t`⑥ fast path: ${n} runs without SillyTavern's callback`;
 /** Rows that never ran nor were skipped are left out of the table. */
 const active = (r) => r.calls + avoided(r) + r.bypass > 0;
-const badge = (text, title, cls = '', attrs = '') => ` <span class="rpk-badge${cls ? ' ' + cls : ''}"${attrs} title="${esc(title)}">${text}</span>`;
+const badge = (text, title, cls = '', attrs = '') => ` <span class="rpk-badge interactable${cls ? ' ' + cls : ''}" role="button" tabindex="0"${attrs} title="${esc(title)}">${text}</span>`;
+/** A clickable icon of the panel: a button to screen readers, focusable, and Enter clicks it (SillyTavern's .interactable). */
+const icon = (cls, title) => `<span class="${cls} interactable" role="button" tabindex="0" title="${esc(title)}"></span>`;
 /** The older spikes, for the ⚡ tooltip, and where a click goes. */
 const spikeHistory = (r) => r.spikes.slice(1, 5).map(sp => '\n' + t`${fmtMs(sp.ms)} ms on ${sp.len} characters` + spikeMes(sp)).join('')
     + (r.spike?.messageId != null ? '\n' + t`Click to scroll to message #${r.spike.messageId}` : '');
@@ -3071,6 +3074,10 @@ let measureBusy = false; // a measurement is running or about to start: one at a
 let measurePass = false; // a measurement is formatting a message: ⑤ and ⑨ serve it but store nothing
 const BUSY = Symbol('busy'); // measureAlone(): another measurement is under way
 const CHANGED = Symbol('changed'); // measureOpenChat(): another chat opened while it ran
+const CANCELLED = Symbol('cancelled'); // measureChat(): the measure button was clicked again
+const STOP = Symbol('stop'); // thrown inside measureChat() to leave its passes
+let measureStop = false; // the running measurement ends before its next message
+let measureDone = 0; // the running measurement's progress, 0 to 1
 
 /**
  * Re-renders every message of the current chat as SillyTavern displays it, first with the features off, then with the
@@ -3084,12 +3091,14 @@ async function measureChat(without = null) {
     const pause = () => globalThis.scheduler?.yield?.() ?? new Promise(resolve => setTimeout(resolve, 0));
     const over = (changes) => Object.assign(Object.create(settings), changes);
     const stageSnap = () => [pipe.regexMs, pipe.markdownMs, pipe.sanitizeMs, pipe.htmlHitMs, pipe.htmlHits, pipe.hookMs];
-    const render = async (times, skip, config) => { // times: receives per-message {i, len, ms}
+    const render = async (pass, times, skip, config) => { // pass 0 or 1; times: receives per-message {i, len, ms}
         let total = 0;
         const before = stageSnap();
         let over16 = 0; // messages over a frame on their own
         let slice = performance.now();
         for (let i = 0; i < chat.length; i++) {
+            if (measureStop) throw STOP;
+            measureDone = (pass + i / chat.length) / 2;
             const m = chat[i];
             const text = m?.extra?.display_text ?? m?.mes; // what SillyTavern shows (a translation, say)
             cfg = config;
@@ -3109,6 +3118,7 @@ async function measureChat(without = null) {
             if (ms > FRAME_BUDGET_MS) over16++;
             if (times) times.push({ i, len: (text?.length ?? 0) + (m?.extra?.reasoning?.length ?? 0), ms });
             if (performance.now() - slice >= MEASURE_SLICE_MS) {
+                showMeasureProgress();
                 await pause();
                 slice = performance.now();
             }
@@ -3130,9 +3140,13 @@ async function measureChat(without = null) {
     const span = [performance.now(), Infinity]; // see inMeasurement()
     measureSpans.push(span);
     if (measureSpans.length > MEASURE_SPANS_KEPT) measureSpans.shift();
+    let cancelled = false;
     try {
-        first = await render(without ? null : times, null, over(without ? CACHES_OFF : FEATURES_OFF));
-        second = await render(null, without, over(without ? CACHES_OFF : { profiler: false, adaptive: false }));
+        first = await render(0, without ? null : times, null, over(without ? CACHES_OFF : FEATURES_OFF));
+        second = await render(1, null, without, over(without ? CACHES_OFF : { profiler: false, adaptive: false }));
+    } catch (e) {
+        if (e !== STOP) throw e;
+        cancelled = true;
     } finally {
         span[1] = performance.now();
         for (const [k, st] of stats) COUNTERS.forEach((c, i) => { st[c] = saved.get(k)?.[i] ?? zero(c); });
@@ -3145,6 +3159,7 @@ async function measureChat(without = null) {
         for (const [k, c] of savedConflicts) conflicts.set(k, c);
         conflictsRev++;
     }
+    if (cancelled) return CANCELLED;
     if (without) return { with: first.total, without: second.total };
     return {
         messages: chat.length, off: first.total, on: second.total, slowest: times.sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_MESSAGES),
@@ -3194,12 +3209,17 @@ export function measureVerdict(m) {
 async function measureAlone(fn) {
     if (measureBusy) return BUSY;
     measureBusy = true;
+    measureStop = false;
+    measureDone = 0;
     ui?.root.classList.add('rpk-measuring');
+    showMeasureProgress();
     try {
         return await fn();
     } finally {
         measureBusy = false;
+        measureStop = false;
         ui?.root.classList.remove('rpk-measuring');
+        showMeasureProgress();
     }
 }
 
@@ -3207,7 +3227,7 @@ async function measureAlone(fn) {
 async function measureOpenChat(without = null) {
     const chat = persistChatKeyNow();
     const m = await measureChat(without);
-    if (!m) return m;
+    if (!m || m === CANCELLED) return m;
     if (persistChatKeyNow() !== chat) return CHANGED;
     measuredChat = chat;
     return m;
@@ -3216,13 +3236,15 @@ async function measureOpenChat(without = null) {
 /** "Measure on this chat" (an empty chat keeps the previous result of the same chat). */
 async function measureNow() {
     const m = await measureOpenChat();
-    if (m && m !== CHANGED) measured = m;
+    if (m?.messages !== undefined) measured = m;
     renderPanel();
     return m;
 }
 
 /** What a measurement's outcome says when it is not a result. */
-const measureNote = (m) => (m === BUSY ? t`A measurement is already running.` : m === CHANGED ? t`Another chat opened during the measurement: nothing was kept.` : t`Nothing to measure: the chat is empty.`);
+const measureNote = (m) => (m === BUSY ? t`A measurement is already running.` : m === CHANGED ? t`Another chat opened during the measurement: nothing was kept.` : m === CANCELLED ? t`Measurement cancelled.` : t`Nothing to measure: the chat is empty.`);
+/** Whether a measurement's outcome is a result (not BUSY, CHANGED, CANCELLED or null). */
+const isResult = (m) => !!m && typeof m === 'object';
 
 function resetStats() {
     stats.clear();
@@ -3271,7 +3293,9 @@ let sortDesc = true;
 let nameFilter = '';
 
 // Cells carry a column class (the narrow layout pins the Script column; tests read cells by it).
-const th = (col, text, title) => `<th class="rpk-col-${col}${SORT_KEYS[col] ? ' rpk-sortable' : ''}${sortBy === col ? ' rpk-sorted' : ''}" data-col="${col}"${title ? ` title="${esc(title)}"` : ''}>${text}${sortBy === col ? (sortDesc ? ' ▾' : ' ▴') : ''}</th>`;
+const th = (col, text, title) => `<th class="rpk-col-${col}${SORT_KEYS[col] ? ' rpk-sortable interactable' : ''}${sortBy === col ? ' rpk-sorted' : ''}" data-col="${col}"`
+    + (SORT_KEYS[col] ? ` tabindex="0" aria-sort="${sortBy !== col ? 'none' : sortDesc ? 'descending' : 'ascending'}"` : '')
+    + `${title ? ` title="${esc(title)}"` : ''}>${text}${sortBy === col ? (sortDesc ? ' ▾' : ' ▴') : ''}</th>`;
 const td = (col, value, cls = '', title = '') => `<td class="rpk-col-${col}${cls ? ' ' + cls : ''}"${title ? ` title="${esc(title)}"` : ''}>${value}</td>`;
 
 const headerHtml = () => `<tr>
@@ -3286,6 +3310,7 @@ const settingsHtml = () => `
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
       <b>Regex Perf Kit</b>
+      <span class="rpk-head-status" id="rpk_head_status"></span>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -3369,6 +3394,7 @@ const settingsHtml = () => `
           <tbody></tbody>
         </table>
       </div>
+      <div class="rpk-note" id="rpk_table_more"></div>
       <details class="rpk-lint" data-section="lint">
         <summary>${t`Lint`} <span class="rpk-dim" id="rpk_lint_count"></span></summary>
         <ul id="rpk_lint_list"></ul>
@@ -3381,6 +3407,7 @@ const settingsHtml = () => `
           <li>${t`<b>Replacer</b> is the part of Total ms spent in the replacement; if it is large, the replacement (macros) is slow, not the pattern.`}</li>
           <li>${t`Marks after a name: <code>(a+)+</code> exponential backtracking (a nested quantifier or an alternation whose branches overlap; hover for the reason and a rewrite), <code>a*a*</code> polynomial backtracking (adjacent overlapping quantifiers), <code>⚡</code> one run over ${SPIKE_MS} ms, <code>∅</code> ran ${INEFFECTIVE_RUNS}+ times without ever matching, <code>⇅</code> an earlier script removes what this one looks for (order conflict), <code>fuse</code> long inputs skipped by ⑦, <code>off</code> turned off by ⑧ (click to turn it back on).`}</li>
           <li>${t`Click a row to open the script in the Regex extension; the stopwatch re-renders this chat without the script and shows the time it costs, the power icon turns it off.`}</li>
+          <li>${t`Click a mark to read what it means; on a touch screen, a column title too.`}</li>
         </ul>
       </details>
 
@@ -3402,6 +3429,7 @@ const SWITCHES = Object.keys(SETTINGS).filter(key => SETTINGS[key].min === undef
 const NUMBERS = Object.keys(SETTINGS).filter(key => SETTINGS[key].min !== undefined); // number fields under Limits
 
 const RENDER_MIN_MS = 500; // the panel re-renders at most this often
+const TABLE_MAX_ROWS = 60; // the table's rows (the name filter reaches the others)
 let ui = null; // panel elements, cached by bindUi()
 const rendered = new WeakMap();
 
@@ -3420,7 +3448,7 @@ const litTitle = (r, lit) => [
 /** A key figure in the summary; the tests read it by its key. */
 const fig = (key, value) => `<b data-k="${key}">${value}</b>`;
 const dim = (html) => `<span class="rpk-dim">${html}</span>`;
-const editIcon = () => ` <span class="rpk-edit fa-solid fa-pencil" title="${esc(t`Open in the Regex extension`)}"></span>`;
+const editIcon = () => ' ' + icon('rpk-edit fa-solid fa-pencil', t`Open in the Regex extension`);
 
 /** The display pipeline as a stacked bar; empty until something was timed. */
 function pipeBarHtml(p) {
@@ -3430,9 +3458,32 @@ function pipeBarHtml(p) {
         + `<div class="rpk-pipe-legend rpk-dim">${esc(t`One display render: ${fmtMs(p.avgPassMs)} ms on average; the regex stage (what ②③④⑥ can save) is ${p.regexPct}% of it.`)}</div>`;
 }
 
+/**
+ * The drawer title's status, seen with the panel collapsed: a measurement under way, else the first warning (the
+ * panel's summary has the details).
+ */
+function renderHeadStatus() {
+    if (!ui) return;
+    let text = inert ? t`⚠ Stopped after internal errors`
+        : !patched ? t`⚠ Not supported by this SillyTavern`
+            : faultLog.count ? t`⚠ Internal errors: ${faultLog.count}`
+                : wrapperWarning ? t`⚠ Another extension wraps the regex engine`
+                    : persistAvailable && settings.persist && persistDbFailed ? t`⚠ ⑤ storage unavailable` : '';
+    if (measureBusy) text = (measureStop ? t`Cancelling...` : t`Measuring ${Math.floor(measureDone * 100)}%`) + (text ? ' ' + text : '');
+    setContent(ui.headStatus, text, 'textContent');
+}
+
+/** The measure button while a measurement runs (its progress, and that a click stops it), and the drawer title. */
+function showMeasureProgress() {
+    if (!ui) return;
+    setContent(ui.measureButton, !measureBusy ? t`Measure on this chat` : measureStop ? t`Cancelling...` : t`Measuring ${Math.floor(measureDone * 100)}% (click to cancel)`, 'textContent');
+    renderHeadStatus();
+}
+
 function renderPanel() {
     if (!ui) return;
     panelDirty = false;
+    renderHeadStatus();
     const s = buildSummary();
     const c = s.counts;
     const lines = [];
@@ -3491,8 +3542,9 @@ function renderPanel() {
         tableStale = true;
     } else {
         tableStale = false;
-        ui.rows = rows.slice(0, 60);
+        ui.rows = rows.slice(0, TABLE_MAX_ROWS);
         renderRows(s, ranks);
+        setContent(ui.more, rows.length > TABLE_MAX_ROWS ? t`Showing ${TABLE_MAX_ROWS} of ${rows.length} scripts: the name filter finds the others.` : '', 'textContent');
     }
 
     setContent(ui.note, !persistAvailable
@@ -3519,9 +3571,9 @@ function renderRows(s, ranks) {
         const lit = fmtNeedles(r);
         const m = rowMeasures.get(r);
         const actions = (m ? `<span class="rpk-row-ms" title="${esc(t`Without this script the chat renders in ${fmtMs(m.without)} ms instead of ${fmtMs(m.with)} ms (③, ⑤ and ⑨ off)`)}">${m.with >= m.without ? '−' : '+'}${fmtMs(Math.abs(m.with - m.without))} ms</span>` : '')
-            + `<span class="rpk-measure-row fa-solid fa-stopwatch" title="${esc(t`Measure this chat without this script`)}"></span>`
-            + (r.spike ? ` <span class="rpk-repro fa-solid fa-copy" title="${esc(t`Copy a repro of the newest spike (pattern, input length and head) for a bug report`)}"></span>` : '')
-            + (r.ids.length ? editIcon() + ` <span class="rpk-off fa-solid fa-power-off" title="${esc(t`Turn this script off`)}"></span>` : '');
+            + icon('rpk-measure-row fa-solid fa-stopwatch', t`Measure this chat without this script`)
+            + (r.spike ? ' ' + icon('rpk-repro fa-solid fa-copy', t`Copy a repro of the newest spike (pattern, input length and head) for a bug report`) : '')
+            + (r.ids.length ? editIcon() + ' ' + icon('rpk-off fa-solid fa-power-off', t`Turn this script off`) : '');
         return `<tr class="${cls}${r.ids.length ? ' rpk-script' : ''}" title="${esc(r.src)}" data-i="${i}">
           ${td('rank', ranks.get(r))}${td('name', esc(r.name) + warnings(r, true).join(''))}
           ${td('runs', r.calls)}${td('total', fmtMs(r.totalMs))}${td('avg', fmtMs(avgMs(r)))}${td('max', fmtMs(r.maxMs))}
@@ -3574,12 +3626,33 @@ async function scriptAction(r, off) {
 function bindUi() {
     const root = document.getElementById('regex_perf_kit');
     const find = (sel) => root.querySelector(sel);
-    ui = { root, summary: find('#rpk_summary'), pipe: find('#rpk_pipe'), thead: find('#rpk_table thead'), tbody: find('#rpk_table tbody'), note: find('#rpk_persist_note'), usage: find('#rpk_usage'), measure: find('#rpk_measure_result'), lintList: find('#rpk_lint_list'), lintCount: find('#rpk_lint_count'), rows: [], lint: [] };
+    ui = { root, headStatus: find('#rpk_head_status'), measureButton: find('#rpk_measure'), more: find('#rpk_table_more'), summary: find('#rpk_summary'), pipe: find('#rpk_pipe'), thead: find('#rpk_table thead'), tbody: find('#rpk_table tbody'), note: find('#rpk_persist_note'), usage: find('#rpk_usage'), measure: find('#rpk_measure_result'), lintList: find('#rpk_lint_list'), lintCount: find('#rpk_lint_count'), rows: [], lint: [] };
 
     /** Shows the current settings in the checkboxes and number fields (at start and after a reset). */
     const syncControls = () => {
         for (const key of SWITCHES) find('#' + controlId(key)).checked = settings[key];
         for (const key of NUMBERS) find('#' + controlId(key)).value = settings[key];
+        showDependents();
+    };
+    /** What a dimmed option says: the feature it belongs to that is off (the nearest one). */
+    const OFF_NOTES = { profiler: () => t`(① off)`, memo: () => t`(③ off)`, streamingSkip: () => t`(④ off)`, streamingThrottle: () => t`(compromise off)`, fastPath: () => t`(⑥ off)` };
+    /** Dims the options of a feature that is off, with a note naming it; an option keeps its own setting meanwhile. */
+    const showDependents = () => {
+        for (const key of SWITCHES) {
+            if (!SETTINGS[key].under) continue;
+            let off = null;
+            for (let up = SETTINGS[key].under; up && !off; up = SETTINGS[up].under) if (!settings[up]) off = up;
+            const label = find('#' + controlId(key)).closest('.rpk-feature');
+            if (!label) continue;
+            label.classList.toggle('rpk-inactive', !!off);
+            let note = label.querySelector('.rpk-off-note');
+            if (!note) {
+                note = document.createElement('span');
+                note.className = 'rpk-off-note';
+                label.querySelector('.rpk-feature-name').append(note);
+            }
+            setContent(note, off ? OFF_NOTES[off]() : '', 'textContent');
+        }
     };
     /** What a changed setting does beyond its value, set by hand or by "Reset settings". */
     const afterChange = (key) => {
@@ -3601,6 +3674,7 @@ function bindUi() {
             settings[key] = el.checked;
             saveSettingsDebounced();
             afterChange(key);
+            showDependents();
             renderPanel();
         });
     }
@@ -3630,7 +3704,8 @@ function bindUi() {
         });
     }
 
-    find('#rpk_reset_settings').addEventListener('click', () => {
+    find('#rpk_reset_settings').addEventListener('click', () => once('reset', async () => {
+        if (!await confirmPopup(`<p>${esc(t`Turn every feature and limit back to its default?`)}</p>`)) return;
         const was = { ...settings };
         Object.assign(settings, defaultSettings); // settings.ui (open sections) is not a feature setting and stays
         syncControls();
@@ -3640,7 +3715,7 @@ function bindUi() {
         saveSettingsDebounced();
         renderPanel();
         toastr.info(t`Settings restored to their defaults.`);
-    });
+    }));
     find('#rpk_refresh').addEventListener('click', () => { markDirty(); renderPanel(); });
     find('#rpk_reset').addEventListener('click', () => { resetStats(); renderPanel(); toastr.info(t`Stats reset.`); });
     for (const [id, build] of [['rpk_copy', buildReportText], ['rpk_copy_json', () => JSON.stringify(buildReportData(), null, 2)], ['rpk_copy_csv', buildReportCsv]]) {
@@ -3662,16 +3737,27 @@ function bindUi() {
             await new Promise(resolve => setTimeout(resolve, 20));
             return fn();
         });
-        if (m === BUSY || m === CHANGED || m === null) toastr.info(measureNote(m));
-        else if (m?.messages !== undefined) toastr.success(measureText(m)); // a full measurement (a row's shows in its row)
+        if (!isResult(m)) toastr.info(measureNote(m));
+        else if (m.messages !== undefined) toastr.success(measureText(m)); // a full measurement (a row's shows in its row)
     };
-    find('#rpk_measure').addEventListener('click', () => measuring(measureNow));
+    find('#rpk_measure').addEventListener('click', () => {
+        if (measureBusy) { // whatever started it, the button stops the running measurement
+            measureStop = true;
+            showMeasureProgress();
+            return;
+        }
+        measuring(measureNow);
+    });
     ui.thead.addEventListener('click', (e) => {
-        const col = e.target.closest('th')?.dataset.col;
+        const th = e.target.closest('th');
+        const col = th?.dataset.col;
         if (!SORT_KEYS[col]) return;
         if (sortBy === col) sortDesc = !sortDesc;
         else [sortBy, sortDesc] = [col, col !== 'name' && col !== 'lit' && col !== 'rank']; // numbers largest first, text A to Z
+        const { title } = th;
+        const name = th.textContent.replace(/ [▾▴]$/, '');
         renderPanel();
+        if (title && noHover()) toastr.info(title, name); // a touch screen shows no tooltip: the column's explanation
     });
     find('#rpk_filter').addEventListener('input', (e) => {
         nameFilter = e.target.value.trim().toLowerCase();
@@ -3684,13 +3770,16 @@ function bindUi() {
         if (e.target.closest('.rpk-measure-row')) {
             measuring(async () => {
                 const m = await measureOpenChat(r);
-                if (m && m !== CHANGED) rowMeasures.set(r, m);
+                if (isResult(m)) rowMeasures.set(r, m);
                 renderPanel();
                 return m;
             });
         } else if (e.target.closest('.rpk-spike')) { // ⚡: scroll to the message of the newest spike
             const id = e.target.closest('.rpk-spike').dataset.mesid;
-            if (id) document.querySelector(`.mes[mesid="${id}"]`)?.scrollIntoView({ block: 'center' });
+            if (id && r.spike) jumpToMessage(id, r.spike);
+            else toastr.info(e.target.closest('.rpk-spike').title, r.name);
+        } else if (e.target.closest('.rpk-badge')) { // the other marks: their explanation (a touch screen shows no tooltip)
+            toastr.info(e.target.closest('.rpk-badge').title, r.name);
         } else if (e.target.closest('.rpk-repro')) {
             if (r.spike) copyText(`${r.src}\n${r.spike.len} chars\n${JSON.stringify(r.spike.head)}`);
         } else if (r.ids.length) {
@@ -3727,6 +3816,7 @@ function bindUi() {
             panelDirty = chipsDirty = true;
         }
         if (document.hidden) return; // a background tab: drawn when it comes back
+        renderHeadStatus(); // shown with the panel collapsed too
         refreshChips();
         if (panelDirty && isShown(content)) {
             panelDirty = false;
@@ -3739,6 +3829,26 @@ function bindUi() {
         installListBadges();
         refresh();
     }, RENDER_MIN_MS);
+}
+
+const FLASH_MS = 1600; // how long a message ⚡ jumped to stays marked
+/** Whether the primary pointer cannot hover (a touch screen): tooltips are not shown there. */
+const noHover = () => !!globalThis.matchMedia?.('(hover: none)').matches;
+
+/**
+ * ⚡: scrolls the chat to the message of a script's newest spike and marks it for a moment. The panel can cover the
+ * chat (a phone), so a toast says where it went; a message that is not on screen is said to be so.
+ */
+function jumpToMessage(id, spike) {
+    const mes = document.querySelector(`#chat .mes[mesid="${id}"]`) ?? document.querySelector(`.mes[mesid="${id}"]`);
+    if (!mes) {
+        toastr.info(t`Message #${id} is not on screen: it was not loaded ("# Messages to Load") or has been deleted.`);
+        return;
+    }
+    mes.scrollIntoView({ block: 'center' });
+    mes.classList.add('rpk-flash');
+    setTimeout(() => mes.classList.remove('rpk-flash'), FLASH_MS);
+    toastr.info(t`Scrolled to message #${id}: its newest spike took ${fmtMs(spike.ms)} ms on ${spike.len} characters.`);
 }
 
 /** Panel actions under way, by name: a second click while one runs does nothing (a double click, a slow save). */
@@ -3810,7 +3920,7 @@ function registerSlash() {
             if (arg === 'measure') {
                 if (liveStream()) return t`Wait until the generation finishes.`;
                 const m = await measureAlone(measureNow);
-                return m && m !== BUSY && m !== CHANGED ? measureText(m) : measureNote(m);
+                return isResult(m) ? measureText(m) : measureNote(m);
             }
             const text = buildReportText();
             if (arg !== 'text' && typeof callGenericPopup === 'function') {
@@ -3911,7 +4021,7 @@ eventSource.on(event_types.CHAT_CHANGED, () => {
         setTimeout(async () => { // once the page has settled
             if (liveStream()) return;
             const m = await measureAlone(measureNow);
-            if (m && m !== BUSY && m !== CHANGED) toastr.info(measureText(m), 'Regex Perf Kit');
+            if (isResult(m)) toastr.info(measureText(m), 'Regex Perf Kit');
         }, 500);
     }
 });

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0 — 2026-12-06
+
+Why this release: the third stage of the review, on what the panel tells and lets you do: the state of a feature's options, a measurement's progress, warnings seen with the drawer collapsed, the meaning of a mark on a touch screen, where ⚡ goes, a reset that cannot happen by accident, and rows past the table's limit. A minor version: the measure button and the marks act differently when clicked.
+
+### Use
+
+- The options of a feature that is off are dimmed, with the feature named after them ("(③ off)", or "(compromise off)" for the compromise's own options); an option keeps its setting for when the feature is on again.
+- The measure button shows the measurement's progress ("Measuring 37% (click to cancel)") and a second click stops it: the stats and the last result stay as they were. Whatever started it (the button, a row's stopwatch, `/regexperf measure`, the automatic one), the button stops it; another start meanwhile is turned away as before.
+- The drawer's title shows, with the panel collapsed, a measurement's progress and the first warning: internal errors (0.5.7's fail-safe), a SillyTavern the extension cannot patch, another extension wrapping the regex engine, ⑤'s storage unavailable.
+- Clicking a mark ((a+)+, a*a*, ⇅, ∅, fuse) shows its explanation in a toast; it used to open the script in the editor, and a touch screen shows no tooltips. On a touch screen, tapping a column title shows its explanation too, as well as sorting.
+- ⚡ scrolls to the spike's message, marks it for a moment and says where it went (the panel can cover the chat on a phone); a message that is not on screen (not loaded, or deleted) is said to be so instead of nothing happening.
+- "Reset settings" asks for confirmation first.
+- Past 60 rows, a line under the table says how many there are and that the name filter finds the others.
+
+### Keyboard
+
+- The marks, the row's buttons, the lint's pencil and the sortable column titles are SillyTavern interactables: Tab reaches them and Enter presses them, through SillyTavern's own keyboard handling. They are buttons to a screen reader, and a sorted column carries `aria-sort`.
+
+### Code
+
+- `SETTINGS` gains `under` (the feature a setting is an option of), from which the dimming is drawn.
+
+### Tests
+
+- 7 cases (128): the dimmed options, the measurement's progress and stop, a mark's explanation and the keyboard attributes, ⚡ to a message off screen and on it, the reset's confirmation, the table's limit line, and a column title on a touch screen. Each fails on 0.5.7. Changed: "Reset settings" scenarios wait for the confirmation; a second click on the measure button stops the measurement, so the 0.5.7 case starts one only; the power icon's attributes include role and tabindex.
+
 ## 0.5.7 — 2026-12-06
 
 Why this release: the second stage of the review, on what happens when something goes wrong (an exception in the extension, damaged settings, a second click, a chat switch during a measurement, a page served over plain HTTP) and on touch screens.

@@ -81,13 +81,14 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
   - **The shares of a display render's stages** (regex / markdown / sanitize / cache lookups) with ⑨'s reuse count and saving; the bar under the summary draws the same shares.
   - **Stutter** (with the option on): frames late during a generation and freezes over 100 ms, tasks over 50 ms and how many of them during a generation, and how much of those tasks was display rendering (the rest: SillyTavern's DOM work, other extensions, this extension's own storage and panel work). How long opening the chat rendered is shown regardless.
   - When regex is under 2%, it says that ②③④ have little to save here.
+- With the drawer collapsed, its title still shows a measurement's progress (Measuring 37%) and the first warning (internal errors, an unsupported version, another extension wrapping the regex engine, ⑤'s storage unavailable); the summary has the details.
 - The panel redraws every 0.5 s while the stats change, and only while it is on screen: closed or scrolled out of view, it waits and is drawn as soon as it shows again. A background tab draws nothing.
 - Each feature is described under its checkbox, and the table's columns and badges under **How to read the table**.
 
 ### Measuring
 
 - **Measure on this chat** re-renders the current chat once with the features off and once on, and shows the time actually saved. It pauses every 12 ms or so of rendering to let the browser handle input and paint, so the page stays usable even through heavy messages; the measurement does not show up in the stats, and ⑤ and ⑨ store nothing for the messages it renders.
-- One measurement runs at a time, whatever asked for it (the button, a row's stopwatch, `/regexperf measure`, the automatic one): the measure buttons dim while it runs, and another click says so.
+- One measurement runs at a time, whatever asked for it (the button, a row's stopwatch, `/regexperf measure`, the automatic one): the measure button shows its progress (Measuring 37%) and stops it when clicked again (the stats and the last result stay as they were); a row's stopwatch or `/regexperf measure` meanwhile says that one is running.
 - The result shows in the chat it measured only: another chat drops it, an empty chat says there is nothing to measure, and a measurement during which another chat opened keeps nothing.
 - Under the result (and in the text report) it lists the 5 slowest messages with the features off (index, length, ms) and gives a **verdict**:
   - the stage shares of the render with the features off;
@@ -103,7 +104,7 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
 - **Replacer** is the part of the total spent in SillyTavern's replacer (group filling, trim strings, macros). If it is large, the replacement is slow, not the pattern.
 - **Matched** counts the runs where the pattern matched (even if the text came out the same); **Changed** those that actually changed the text.
 - Scripts whose **Literal** column says "none" get no benefit from ② and always run (unless the minimum length alone rules a message out). `"a" & "b"` means both must be present, `"a" | "b"` any one of them; hover a cell for the shortest possible match and, when there is no literal, the reason (only classes, every literal optional, a branch without one, ...).
-- The table lists only patterns that ran or were skipped at least once, and at most 60 of them (the filter applies first). In a narrow panel (phones) no column is hidden: the table scrolls sideways, and the Script column sticks to the left.
+- The table lists only patterns that ran or were skipped at least once, and at most 60 of them (the filter applies first). Past 60, a line under the table says how many there are; the name filter finds the others. In a narrow panel (phones) no column is hidden: the table scrolls sideways, and the Script column sticks to the left.
 - Click a row to open the script in SillyTavern's regex editor. The power button at the end of the row turns the script off (saved through the regex engine, so the Regex drawer may stay closed). The stopwatch button re-renders this chat without that one script and shows the time it costs (ms) inline in the row (measured with ③, ⑤ and ⑨ off; it does not show up in the stats). Patterns that are not scripts have none of these.
 - While a pointer is down on the table it is not redrawn: the 0.5 s refresh re-sorts the rows, and the row under your finger stays the script it was.
 - On touch screens the row's buttons, the badges next to a name and the lint's pencil become 28 px targets, and the row's buttons show without hovering.
@@ -113,9 +114,11 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
 - `(a+)+` exponential backtracking: a nested quantifier or an alternation whose branches can start with the same character, as the static analyzer reads the pattern's shape. Hover for the reason and a rewrite; the text report has a "Backtracking risks" section.
 - `a*a*` polynomial backtracking: adjacent quantifiers that can match the same characters.
 - `fuse` inputs ⑦ skipped. `off` a script ⑧ turned off for the session (click to turn it back on).
-- `⚡` a single run took over 50 ms. The 20 newest spikes are kept with the message they happened on: hover the badge for the newest spike's input length and first 80 characters, click it to scroll to that message, and use the copy icon in the row to put a repro (pattern, input length and head) on the clipboard. Also listed in the text report's "Spikes" section.
+- `⚡` a single run took over 50 ms. The 20 newest spikes are kept with the message they happened on: hover the badge for the newest spike's input length and first 80 characters, click it to scroll to that message (marked for a moment, with a toast saying where; a message that is not on screen, not loaded or deleted, is said to be so), and use the copy icon in the row to put a repro (pattern, input length and head) on the clipboard. Also listed in the text report's "Spikes" section.
 - `⇅` order conflict: an earlier script removed what this one looks for, so a match was lost. The summary and the report name the pair and the count; on inputs up to 4000 characters the match is verified by running the pattern.
 - `∅` ran 20+ times without ever matching (a candidate to disable, also listed in the summary). A script that matches but leaves the text as it is gets no mark.
+- Click a mark to read its explanation in a toast (a touch screen shows no tooltips); on a touch screen, tapping a column title explains it as well as sorting.
+- The marks, the row's buttons and the sortable column titles can be reached with Tab and pressed with Enter (SillyTavern's keyboard controls).
 
 ### Lint and invalid patterns
 
@@ -132,6 +135,8 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
 ### Limits and settings
 
 - **Limits** holds the size limits of ③, ⑤ and ⑨, the compromise interval, ⑦'s and ⑧'s thresholds, and the switches for the lint and the Regex list's cost chips.
+- The options of a feature that is off are dimmed, with the feature named after them ("(③ off)"); they keep their own setting for when it is on again.
+- "Reset settings" asks for confirmation first.
 - A saved setting of the wrong kind or out of range (a hand-edited settings file, say) is repaired when the extension loads: the default, or the nearest value in range. The repairs are listed once in the console.
 - "③ Key the cache by a hash of the input" (off by default) keeps a 64-bit hash instead of each input, about halving the memory; the cost is hashing every input, and two inputs of the same length and hash (once in billions with 64 bits) would share a result.
 - The line above Limits shows ③'s and ⑨'s usage and ⑤'s (messages stored for this chat; size of all chats against the limit).

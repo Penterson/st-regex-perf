@@ -463,8 +463,8 @@
     margin-left: 0.3em;
 }
 
-/* A control whose work is running: a measurement, clearing saved results, a lint fix, turning a script off. */
-.regex-perf-kit.rpk-measuring #rpk_measure,
+/* A control whose work is running: a measurement (the measure button itself shows its progress and stops it),
+   clearing saved results, a lint fix, turning a script off. */
 .regex-perf-kit.rpk-measuring .rpk-act .rpk-measure-row,
 .regex-perf-kit.rpk-busy-clear #rpk_clear_persist,
 .regex-perf-kit.rpk-busy-fix .rpk-fix,
@@ -498,5 +498,55 @@
 
     .regex-perf-kit .rpk-lint .rpk-fix {
         padding: 6px 0.8em;
+    }
+}
+
+/* An option of a feature that is off: dimmed, with a note naming that feature; it keeps its own setting. */
+.regex-perf-kit .rpk-feature.rpk-inactive {
+    opacity: 0.55;
+}
+
+.regex-perf-kit .rpk-off-note {
+    margin-left: 0.4em;
+    font-size: 0.9em;
+    font-weight: 400;
+}
+
+.regex-perf-kit .rpk-off-note:empty {
+    display: none;
+}
+
+/* The drawer title, seen with the panel collapsed: a measurement's progress, or the first warning. */
+.regex-perf-kit .rpk-head-status {
+    min-width: 0;
+    margin: 0 auto 0 0.6em;
+    overflow: hidden;
+    font-size: 0.85em;
+    font-weight: 400;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    opacity: 0.75;
+}
+
+.regex-perf-kit.rpk-measuring #rpk_measure {
+    font-variant-numeric: tabular-nums;
+}
+
+/* ⚡: the message a spike happened on, marked for a moment after the jump (outside the panel, in the chat). */
+.mes.rpk-flash {
+    outline: 2px solid var(--SmartThemeQuoteColor, #c9a26d);
+    outline-offset: -2px;
+    animation: rpk-flash 1.6s ease-out forwards;
+}
+
+@keyframes rpk-flash {
+    to {
+        outline-color: transparent;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mes.rpk-flash {
+        animation: none;
     }
 }

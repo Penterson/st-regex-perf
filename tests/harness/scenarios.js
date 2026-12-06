@@ -698,6 +698,7 @@ export async function resetSettings(h) {
     const changed = { prefilter: rpk.prefilter, memoMaxEntries: rpk.memoMaxEntries, persistDbMaxMB: rpk.persistDbMaxMB };
     const saves = h.st.counters.saveSettings;
     button.click();
+    await sleep(20); // the confirmation popup answers
     const after = { ...rpk };
     const controls = { prefilter: root.querySelector('#rpk_prefilter').checked, memoMaxEntries: root.querySelector('#rpk_memoMaxEntries').value, persistDbMaxMB: root.querySelector('#rpk_persistDbMaxMB').value };
     const limits = root.querySelector('details[data-section="limits"]');
@@ -2215,6 +2216,7 @@ export async function resetSettingsEffects(h) {
     };
     const before = await state();
     panel().querySelector('#rpk_reset_settings').click();
+    await sleep(20); // the confirmation popup answers
     return { before, after: { ...await state(), breaker: rpk.breaker, frameStats: rpk.frameStats } };
 }
 
@@ -2571,6 +2573,7 @@ export async function faultSafety(h, { mode }) {
         errors: errors.filter(e => e.startsWith('[RegexPerf]')).length,
         engineGets: after?.constructor?.name ?? null,
         warning: [...panel(true)?.querySelectorAll('#rpk_summary .rpk-warn') ?? []].map(e => e.textContent).find(text => /internal errors/i.test(text)) ?? null,
+        head: document.getElementById('rpk_head_status')?.textContent ?? null,
         toasts: h.toasts.filter(([k]) => k === 'error').map(([, m]) => m),
     };
 }
@@ -2606,7 +2609,6 @@ export async function measureChats(h) {
     await open(base, Array.from({ length: 6 }, (_, i) => msg(`${i} **b**`)));
     let n = h.toasts.length;
     button.click();
-    button.click(); // within the "Measuring..." toast's delay
     out.busySlash = await h.commands.regexperf.callback({}, 'measure');
     await until(() => !root.classList.contains('rpk-measuring'));
     out.first = { toasts: toastsSince(n), shown: result() };
@@ -2746,4 +2748,175 @@ export async function touchLayout(h) {
         icons,
         overflow: Math.max(...[...limits.querySelectorAll('.rpk-grid > label')].map(l => Math.round(l.getBoundingClientRect().right - right))),
     };
+}
+
+// ---- 0.6.0 ----
+
+/**
+ * The options of a feature that is off are dimmed, with a note naming the nearest feature that is off; their own
+ * setting stays. ③ off dims its two options; ④ off dims the compromise and, through it, the compromise's options.
+ */
+export async function subOptions(h) {
+    const root = panel();
+    if (!root) return null;
+    const ids = ['rpk_profilerSampling', 'rpk_memoStatic', 'rpk_stream_throttle', 'rpk_streamingIncremental', 'rpk_fastPathStatic'];
+    const state = () => Object.fromEntries(ids.map(id => {
+        const label = root.querySelector('#' + id).closest('.rpk-feature');
+        return [id, label.classList.contains('rpk-inactive') ? label.querySelector('.rpk-off-note')?.textContent ?? '?' : null];
+    }));
+    const out = { start: state() };
+    setControl(root, 'rpk_memo', false);
+    setControl(root, 'rpk_streaming', false);
+    out.off = state();
+    setControl(root, 'rpk_stream_throttle', true);
+    out.compromiseOn = state();
+    setControl(root, 'rpk_memo', true);
+    setControl(root, 'rpk_streaming', true);
+    out.on = state();
+    out.kept = { memoStatic: h.extension_settings.regex_perf_kit.memoStatic, streamingIncremental: h.extension_settings.regex_perf_kit.streamingIncremental };
+    return out;
+}
+
+/**
+ * The measure button shows a measurement's progress and stops it when clicked again: the stats and the last result
+ * stay as they were, and the drawer's title shows the progress too.
+ */
+export async function measureCancel(h) {
+    await useScripts(h, [script({ scriptName: 'Slow macro', findRegex: '/@/g', replaceString: '{{slow}}', markdownOnly: true })]); // 2 ms a match
+    h.st.setState({ chat: Array.from({ length: 10 }, (_, i) => msg(`${i} ${'@'.repeat(10)}`)) });
+    const root = panel();
+    const button = root?.querySelector('#rpk_measure');
+    if (!button) return null;
+    const head = root.querySelector('#rpk_head_status');
+    const table = async () => (await report(h)).split('\n\n')[1];
+    const before = await table();
+    const n = h.toasts.length;
+    const out = { idle: { button: button.textContent, head: head.textContent } };
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true }); // timers get their turns
+    try {
+        button.click();
+        await until(() => /[1-9]\d*%/.test(button.textContent));
+        out.during = { button: button.textContent, head: head.textContent };
+        button.click();
+        out.stopping = button.textContent;
+        await until(() => !root.classList.contains('rpk-measuring'));
+    } finally {
+        delete globalThis.scheduler;
+    }
+    out.after = {
+        button: button.textContent,
+        head: head.textContent,
+        toasts: h.toasts.slice(n).map(([k, m]) => `${k}: ${m}`),
+        shown: root.querySelector('#rpk_measure_result').textContent,
+        measured: (await json(h)).measured,
+        statsUnchanged: (await table()) === before,
+    };
+    return out;
+}
+
+/**
+ * A mark explains itself when clicked (a touch screen shows no tooltip) instead of opening the script; the table's
+ * marks, icons and sortable titles are SillyTavern interactables (focusable, Enter clicks them), and aria-sort follows
+ * the sort.
+ */
+export async function markHelp(h) {
+    await useScripts(h, [script({ scriptName: 'Risky', findRegex: '/(x+x+)+y/g', replaceString: 'Y' })]);
+    h.engine.getRegexedString('xxxy', P.AI);
+    const root = panel(true);
+    if (!root) return null;
+    const row = rowOf(root, 'Risky');
+    const badge = [...row.querySelectorAll('.rpk-badge')].find(b => b.textContent === '(a+)+');
+    const n = h.toasts.length;
+    badge.click();
+    const toasts = h.toasts.slice(n).map(([k, m]) => `${k}: ${m}`);
+    const focusable = (el) => el.classList.contains('interactable') && el.getAttribute('tabindex') === '0';
+    const keyboard = {
+        badge: focusable(badge) && badge.getAttribute('role') === 'button',
+        icons: [...row.querySelectorAll('.rpk-act > span:not(.rpk-row-ms)')].every(el => focusable(el) && el.getAttribute('role') === 'button'),
+        headers: [...root.querySelectorAll('#rpk_table th.rpk-sortable')].every(focusable),
+    };
+    const sortOf = (col) => root.querySelector(`#rpk_table th[data-col="${col}"]`).getAttribute('aria-sort');
+    const unsorted = sortOf('runs');
+    root.querySelector('#rpk_table th[data-col="runs"]').click();
+    const sorted = [sortOf('runs'), sortOf('name')];
+    return { toasts, title: badge.title, keyboard, unsorted, sorted, headerToasts: h.toasts.length - n - toasts.length };
+}
+
+/** ⚡ to a message that is not on screen says so; to one that is, scrolls to it, marks it for a moment and says where. */
+export async function spikeJump(h) {
+    await useScripts(h, [script({ scriptName: 'Slow macro', findRegex: '/@/g', replaceString: '{{slow}}', markdownOnly: true })]);
+    h.st.setState({ chat: [0, 1].map(i => msg('@'.repeat(30) + i)) });
+    for (let i = 0; i < 2; i++) h.st.messageFormatting(h.st.chat[i].mes, 'Char', false, false, i); // 60 ms each: the newest spike is #1
+    const root = panel(true);
+    if (!root) return null;
+    const bolt = () => [...rowOf(root, 'Slow macro').querySelectorAll('.rpk-badge')].find(b => b.textContent === '⚡');
+    let n = h.toasts.length;
+    bolt().click();
+    const missing = h.toasts.slice(n).map(([k, m]) => `${k}: ${m}`);
+    const mes = document.createElement('div');
+    mes.className = 'mes';
+    mes.setAttribute('mesid', '1');
+    document.getElementById('chat').append(mes);
+    const scrollIntoView = Element.prototype.scrollIntoView;
+    let scrolled = null;
+    Element.prototype.scrollIntoView = function () { scrolled = this.getAttribute('mesid'); };
+    n = h.toasts.length;
+    try {
+        bolt().click();
+    } finally {
+        Element.prototype.scrollIntoView = scrollIntoView;
+    }
+    const shown = { scrolled, flash: mes.classList.contains('rpk-flash'), toasts: h.toasts.slice(n).map(([k, m]) => `${k}: ${m}`) };
+    await sleep(1800);
+    shown.flashAfter = mes.classList.contains('rpk-flash');
+    mes.remove();
+    return { missing, shown };
+}
+
+/** "Reset settings" asks first: declined, nothing changes; accepted, the defaults are back. */
+export async function resetConfirm(h) {
+    const root = panel();
+    if (!root) return null;
+    setControl(root, 'rpk_prefilter', false);
+    const getContext = SillyTavern.getContext;
+    const asked = [];
+    SillyTavern.getContext = () => ({ ...getContext(), callGenericPopup: async (content) => { asked.push(String(content)); return 0; } });
+    try {
+        root.querySelector('#rpk_reset_settings').click();
+        await sleep(20);
+    } finally {
+        SillyTavern.getContext = getContext;
+    }
+    const declined = h.extension_settings.regex_perf_kit.prefilter;
+    root.querySelector('#rpk_reset_settings').click();
+    await sleep(20);
+    return { asked: asked.length, question: asked[0] ?? '', declined, accepted: h.extension_settings.regex_perf_kit.prefilter };
+}
+
+/** The table shows 60 rows at most; under it, how many there are and that the name filter finds the others. */
+export async function tableMore(h) {
+    const scripts = Array.from({ length: 70 }, (_, i) => script({ scriptName: 'S' + i, findRegex: `/q${i}q/g`, replaceString: 'x' }));
+    await useScripts(h, scripts);
+    for (let i = 0; i < 70; i++) h.engine.getRegexedString(`q${i}q`, P.AI);
+    const root = panel(true);
+    if (!root) return null;
+    const state = () => ({ rows: root.querySelectorAll('#rpk_table tbody tr').length, more: root.querySelector('#rpk_table_more').textContent });
+    const all = state();
+    const filter = root.querySelector('#rpk_filter');
+    filter.value = 'S1';
+    filter.dispatchEvent(new Event('input'));
+    return { all, filtered: state() };
+}
+
+/** On a touch screen a sortable column title explains itself when tapped, after sorting. */
+export async function touchHelp(h) {
+    await useScripts(h, [script({ scriptName: 'R', findRegex: '/r/g', replaceString: 'R' })]);
+    h.engine.getRegexedString('r', P.AI);
+    const root = panel(true);
+    if (!root) return null;
+    const n = h.toasts.length;
+    const th = root.querySelector('#rpk_table th[data-col="runs"]');
+    const title = th.title;
+    th.click();
+    return { hoverNone: matchMedia('(hover: none)').matches, title, toasts: h.toasts.slice(n).map(([k, m]) => `${k}: ${m}`), sorted: root.querySelector('#rpk_table th[data-col="runs"]').getAttribute('aria-sort') };
 }
