@@ -2839,7 +2839,7 @@ export async function markHelp(h) {
     const unsorted = sortOf('runs');
     root.querySelector('#rpk_table th[data-col="runs"]').click();
     const sorted = [sortOf('runs'), sortOf('name')];
-    return { toasts, title: badge.title, keyboard, unsorted, sorted, headerToasts: h.toasts.length - n - toasts.length };
+    return { toasts, title: badge.title, keyboard, unsorted, sorted, headerToasts: h.toasts.length - n - toasts.length, hoverNone: matchMedia('(hover: none)').matches };
 }
 
 /** ⚡ to a message that is not on screen says so; to one that is, scrolls to it, marks it for a moment and says where. */

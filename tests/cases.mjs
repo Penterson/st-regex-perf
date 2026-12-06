@@ -1352,7 +1352,8 @@ test('a mark explains itself when clicked instead of opening the script; marks, 
     assert.deepEqual(r.keyboard, { badge: true, icons: true, headers: true });
     assert.equal(r.unsorted, 'none');
     assert.deepEqual(r.sorted, ['descending', 'none']);
-    assert.equal(r.headerToasts, 0, 'with a mouse, the title stays a tooltip');
+    // a column title explains itself in a toast only where the pointer cannot hover (a headless Linux runner has no mouse)
+    assert.equal(r.headerToasts, r.hoverNone ? 1 : 0, `hover: none is ${r.hoverNone}`);
 });
 
 test('⚡ to a message that is not on screen says so; to one that is, scrolls, marks it for a moment and says where', async ({ each }) => {
