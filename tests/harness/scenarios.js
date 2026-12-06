@@ -1200,7 +1200,7 @@ export async function rebuilds(h) {
     return { outs, builds: [s0.infoBuilds, s1.infoBuilds, s2.infoBuilds], active: [s0.active, s1.active, s2.active] };
 }
 
-/** Feature list 1.4. "Measure on this chat" yields to the page between chunks of messages. */
+/** Feature list 1.4. "Measure on this chat" yields to the page while it runs (by time since 0.5.6, see measureSlices). */
 export async function measureAsync(h) {
     const corpus = await import('./corpus.js');
     await useScripts(h, corpus.SCRIPTS());
@@ -1209,26 +1209,30 @@ export async function measureAsync(h) {
     const button = root?.querySelector('#rpk_measure');
     if (!button) return null;
     // Without scheduler.yield() the measurement falls back to a timeout, so a timer of our own gets a turn at every
-    // chunk (with scheduler.yield(), Chrome runs the continuation before other timers: that path yields to rendering).
+    // yield (with scheduler.yield(), Chrome runs the continuation before other timers: that path yields to rendering).
     Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true });
     let ticks = 0;
     let running = true;
+    let last = 0;
+    let maxGap = 0;
     const tick = () => {
         if (!running) return;
+        const now = performance.now();
+        if (last) maxGap = Math.max(maxGap, now - last);
+        last = now;
         ticks++;
         setTimeout(tick, 0);
     };
     try {
+        setTimeout(tick, 0); // from before the click: the longest gap covers the whole measurement
         button.click();
-        await sleep(25); // the "Measuring..." toast's delay: the measurement starts after it
-        setTimeout(tick, 0);
         const until = Date.now() + 5000;
         while (Date.now() < until && !root.querySelector('#rpk_measure_result p')) await sleep(0);
     } finally {
         running = false;
         delete globalThis.scheduler;
     }
-    return { ticks, text: root.querySelector('#rpk_measure_result p')?.textContent ?? '', messages: h.st.chat.length };
+    return { ticks, maxGap: Math.round(maxGap), text: root.querySelector('#rpk_measure_result p')?.textContent ?? '', messages: h.st.chat.length };
 }
 
 /** Feature list 1.3. ⑤ usage is kept incrementally and matches a full scan of the chat. */
@@ -1481,6 +1485,7 @@ export async function listBadges(h) {
     const list = document.getElementById('saved_regex_scripts'); // the harness page has the drawer's global list
     const render = () => { list.innerHTML = `<div id="${s.id}" class="regex-script-label"><span class="regex_script_name">Status card</span></div>`; };
     render();
+    pinLists();
     for (let i = 0; i < 5; i++) h.engine.getRegexedString(`<status>${i}</status>`, P.AI, { isMarkdown: true });
     await sleep(1200); // the panel's refresh interval installs the observer and draws the chip
     const chip1 = list.querySelector('.rpk-chip')?.textContent ?? null;
@@ -2345,5 +2350,172 @@ export async function panelEscapes(h) {
         offAttributes: off ? [...off.attributes].map(a => a.name) : [],
         injected: !!document.querySelector('#rpk_table b#rpk_probe'),
         empty: root.querySelector('#rpk_table .rpk-empty')?.textContent ?? null,
+    };
+}
+
+// ---- 0.5.6 ----
+
+/**
+ * Keeps the Regex lists on screen: the chips are drawn only there, and the lists sit under the panel, which grows as
+ * its table fills (a list scrolled into view would be pushed out again).
+ */
+function pinLists() {
+    Object.assign(document.getElementById('regex_container').style, { position: 'fixed', top: '0', right: '0', width: '320px', maxHeight: '50vh', overflow: 'auto' });
+}
+
+/** Scans of the Regex lists (each chip pass scans every list once) while fn runs, and layout reads through offsetParent. */
+async function countListWork(fn) {
+    let scans = 0;
+    let layoutReads = 0;
+    const qsa = Element.prototype.querySelectorAll;
+    Element.prototype.querySelectorAll = function (sel) {
+        if (sel === '.regex-script-label[id]') scans++;
+        return qsa.call(this, sel);
+    };
+    const parent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetParent');
+    Object.defineProperty(HTMLElement.prototype, 'offsetParent', { configurable: true, get() { layoutReads++; return parent.get.call(this); } });
+    try {
+        await fn();
+    } finally {
+        Element.prototype.querySelectorAll = qsa;
+        Object.defineProperty(HTMLElement.prototype, 'offsetParent', parent);
+    }
+    return { scans, layoutReads };
+}
+
+/**
+ * The cost chips and the panel's refresh. While the stats keep changing, the chips are redrawn on the refresh beat
+ * (500 ms): their own edits do not wake the list observer. With the list and the panel off screen nothing is redrawn,
+ * nor is layout read; each is drawn as soon as it shows again.
+ */
+export async function chipRefresh(h) {
+    const scripts = Array.from({ length: 20 }, (_, i) => script({ scriptName: 'C' + i, findRegex: `/<c${i}>([\\s\\S]*?)<\\/c${i}>/g`, replaceString: '$1', markdownOnly: true }));
+    await useScripts(h, scripts);
+    const root = panel();
+    if (!root) return null;
+    const list = document.getElementById('saved_regex_scripts');
+    list.innerHTML = scripts.map(s => `<div id="${s.id}" class="regex-script-label"><span class="regex_script_name">${s.scriptName}</span></div>`).join('');
+    pinLists();
+    const run = () => { for (let i = 0; i < scripts.length; i++) h.engine.getRegexedString(`<c${i}>x</c${i}> ${Math.random()}`, P.AI, { isMarkdown: true }); };
+    run();
+    await sleep(1200); // the observers are installed and the chips drawn
+    const lists = document.querySelectorAll('#regex_container > div').length;
+    const out = { lists, chips: list.querySelectorAll('.rpk-chip').length };
+    // on screen, every 10 ms a burst of runs for 2 s
+    const busy = await countListWork(async () => {
+        const end = performance.now() + 2000;
+        while (performance.now() < end) {
+            run();
+            await sleep(10);
+        }
+        await sleep(100);
+    });
+    out.busy = { passes: busy.scans / lists, layoutReads: busy.layoutReads };
+    // off screen: the Regex drawer collapsed and the panel closed, one burst, then 2 s idle
+    const content = root.querySelector('.inline-drawer-content');
+    const container = document.getElementById('regex_container');
+    container.style.display = 'none';
+    content.style.display = 'none';
+    await sleep(100); // the observer reports both hidden
+    const runs = () => root.querySelector('#rpk_summary [data-k="runs"]')?.textContent ?? '';
+    const chipText = () => list.querySelector('.rpk-chip')?.textContent ?? '';
+    const before = { runs: runs(), chip: chipText() };
+    let panelWrites = 0;
+    const mo = new MutationObserver((recs) => { panelWrites += recs.length; });
+    mo.observe(content, { childList: true, subtree: true, characterData: true });
+    const hidden = await countListWork(async () => {
+        run();
+        await sleep(2000);
+    });
+    mo.disconnect();
+    out.hidden = { passes: hidden.scans / lists, layoutReads: hidden.layoutReads, panelWrites, runsUnchanged: runs() === before.runs };
+    // shown again: drawn at once, before the next refresh beat would come round
+    content.style.display = '';
+    let t0 = performance.now();
+    while (runs() === before.runs && performance.now() - t0 < 1000) await sleep(5);
+    out.panelShownMs = Math.round(performance.now() - t0);
+    out.panelUpdated = runs() !== before.runs;
+    container.style.display = '';
+    t0 = performance.now();
+    while (chipText() === before.chip && performance.now() - t0 < 1000) await sleep(5);
+    out.chipsShownMs = Math.round(performance.now() - t0);
+    out.chipsUpdated = chipText() !== before.chip;
+    list.innerHTML = '';
+    return out;
+}
+
+/**
+ * "Measure on this chat" yields by time, not by a count of messages: with messages of 20 ms each, the page gets a turn
+ * after every message instead of every tenth (without scheduler.yield(), a timer of our own gets each turn).
+ */
+export async function measureSlices(h) {
+    await useScripts(h, [script({ scriptName: 'Slow macro', findRegex: '/@/g', replaceString: '{{slow}}', markdownOnly: true })]); // 2 ms a match
+    h.st.setState({ chat: Array.from({ length: 12 }, (_, i) => msg(`${i} ${'@'.repeat(10)}`)) });
+    if (!h.commands.regexperf) return null;
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true });
+    let ticks = 0;
+    let running = true;
+    let last = 0;
+    let maxGap = 0;
+    const tick = () => {
+        if (!running) return;
+        const now = performance.now();
+        if (last) maxGap = Math.max(maxGap, now - last);
+        last = now;
+        ticks++;
+        setTimeout(tick, 0);
+    };
+    let text;
+    try {
+        setTimeout(tick, 0);
+        await sleep(10);
+        text = await h.commands.regexperf.callback({}, 'measure');
+    } finally {
+        running = false;
+        delete globalThis.scheduler;
+    }
+    return { ticks, maxGap: Math.round(maxGap), text, messages: h.st.chat.length };
+}
+
+/**
+ * ⑤ and SillyTavern's deletions: CHAT_DELETED, GROUP_CHAT_DELETED and CHARACTER_DELETED drop the deleted chats' rows
+ * (the open chat's memory copy too) while another chat keeps its own, the usage figures follow, and the extension's
+ * listener does not hold SillyTavern's emit while the database works.
+ */
+export async function persistDeleted(h) {
+    applyProfile(h, { persist: true });
+    await useScripts(h, [script({ findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true })]);
+    const base = h.st.chatId;
+    const texts = ['one **a**', 'two **b**'];
+    const open = async (state) => {
+        h.st.setState({ chat: texts.map(t => msg(t)), ...state });
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+        texts.forEach((_, i) => h.st.messageFormatting(h.st.chat[i].mes, 'Char', false, false, i));
+        await settle(h);
+    };
+    const avatar = `del-${base}.png`;
+    const chats = { keep: 'keep-' + base, solo: 'solo-' + base, group: 'group-' + base, owned: 'owned-' + base };
+    await open({ chatId: chats.keep, groupId: undefined, characters: [], this_chid: undefined });
+    await open({ chatId: chats.solo });
+    await open({ chatId: chats.group, groupId: 'g-' + base });
+    await open({ chatId: chats.owned, groupId: undefined, characters: [{ avatar, name: 'Char' }], this_chid: 0 });
+    const counts = async () => {
+        const rows = await idbRows(h, { all: true });
+        return Object.fromEntries(Object.entries(chats).map(([k, id]) => [k, rows.filter(r => r.chat.endsWith(':' + id)).length]));
+    };
+    const before = await counts();
+    const json0 = await json(h);
+    if (!json0) return { before };
+    await h.eventSource.emit(h.event_types.CHAT_DELETED, chats.solo);
+    const pendingAfterEmit = (await json(h)).memo.persist.pending; // still working: the emit did not wait for it
+    await h.eventSource.emit(h.event_types.GROUP_CHAT_DELETED, chats.group);
+    await h.eventSource.emit(h.event_types.CHARACTER_DELETED, { id: 0, character: { avatar, name: 'Char' } });
+    const after = await counts(); // idbRows() waits for ⑤ to settle
+    const all = await idbRows(h, { all: true });
+    const p = (await json(h)).memo.persist;
+    return {
+        before, after, pendingAfterEmit,
+        openChatEntries: p.entries,
+        usage: { dbRows: p.dbRows, dbBytes: p.dbBytes, scanRows: all.length, scanBytes: all.reduce((a, r) => a + r.n, 0) },
     };
 }

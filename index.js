@@ -1055,7 +1055,8 @@ const SPIKE_KEEP = 20; // spikes kept per script
 let passMessageId = null; // the message a display pass formats (null outside one)
 const SAMPLE_AFTER = 1000; // ① with profilerSampling, a script past this many runs is timed on 1 run in SAMPLE_EVERY
 const SAMPLE_EVERY = 8;
-let statsDirty = false; // the stats changed since the panel was last rendered
+let statsDirty = false; // the stats changed since the last refresh tick, which hands it to the panel and the chips
+let panelDirty = false; // the panel has changes it has not drawn (it was off screen)
 let tripSeq = 0; // ⑧ ids for the Undo controls
 
 /** ⑧ Turns a script off for the session and says so, with Undo and Open script in the toast. */
@@ -1092,6 +1093,7 @@ let prevStat = null;
 let prevIn = null;
 let prevOut = null;
 const conflicts = new Map(); // "earlierSrc\0laterSrc" -> {earlier, later, count, confirmed, sample}
+let conflictsRev = 0; // bumped when an entry is added or the map is refilled (see conflictsOf())
 let streamApply = false; // a ④ compromise pass that does run the display scripts
 let streamSkippedMsg = null; // ④ the message whose display scripts were last skipped while streaming, until its final render
 let displayPass = false; // a message is being formatted for display
@@ -1458,7 +1460,10 @@ function noteConflict(earlier, later, input, test, native, keep) {
     }
     const key = earlier.src + '\0' + later.src;
     let c = conflicts.get(key);
-    if (!c) conflicts.set(key, c = { earlier, later, count: 0, confirmed: false, sample: input.slice(0, SPIKE_HEAD) });
+    if (!c) {
+        conflicts.set(key, c = { earlier, later, count: 0, confirmed: false, sample: input.slice(0, SPIKE_HEAD) });
+        conflictsRev++;
+    }
     c.count++;
     if (confirmed) c.confirmed = true;
 }
@@ -2207,8 +2212,22 @@ const fmtNeedles = (r) => {
 const avoided = (r) => r.skipped + r.hits + r.streamSkipped;
 const savedMs = (r) => avoided(r) * avgMs(r);
 const ineffective = (r) => r.calls >= INEFFECTIVE_RUNS && !r.seenMatched;
-/** Conflicts in which r is the later script. */
-const conflictsOf = (r) => [...conflicts.values()].filter(c => c.later === r);
+const NO_CONFLICTS = Object.freeze([]);
+let conflictsByLater = null; // later stat -> its conflicts, built once per conflictsRev
+let conflictsIndexed = -1;
+/** Conflicts in which r is the later script: the map is indexed once per change, not scanned once per row. */
+function conflictsOf(r) {
+    if (conflictsIndexed !== conflictsRev) {
+        conflictsByLater = new Map();
+        for (const c of conflicts.values()) {
+            const list = conflictsByLater.get(c.later);
+            if (list) list.push(c);
+            else conflictsByLater.set(c.later, [c]);
+        }
+        conflictsIndexed = conflictsRev;
+    }
+    return conflictsByLater.get(r) ?? NO_CONFLICTS;
+}
 const conflictText = (c) => (c.confirmed
     ? t`"${c.earlier.name}" runs first and removes what "${c.later.name}" would have matched: ${c.count} times`
     : t`"${c.earlier.name}" runs first and removes the literal "${c.later.name}" looks for: ${c.count} times (match not verified on long inputs)`);
@@ -2246,7 +2265,7 @@ function buildSummary() {
     const streamSkipped = sum('streamSkipped');
     const top = rows.find(r => r.calls > 0);
     const { chat } = ctx();
-    const persist = persistAvailable ? { entries: persistMem.size, bytes: persistMemBytes, dbRows: persistDbRows, dbBytes: persistDbBytes, maxMB: settings.persistDbMaxMB, loaded: persistLoaded, pending: persistPending.size + persistInFlight, available: !persistDbFailed } : null;
+    const persist = persistAvailable ? { entries: persistMem.size, bytes: persistMemBytes, dbRows: persistDbRows, dbBytes: persistDbBytes, maxMB: settings.persistDbMaxMB, loaded: persistLoaded, pending: persistPending.size + persistInFlight + persistForgetting, available: !persistDbFailed } : null;
     return {
         counts,
         invalid,
@@ -2329,6 +2348,7 @@ let persistMemBytes = 0;
 const persistPending = new Map(); // rows waiting for the next flush, by id
 let persistFlushTimer = 0;
 let persistInFlight = 0; // rows of the running flush (the JSON's `pending` counts them)
+let persistForgetting = 0; // deletions of deleted chats' rows under way (counted in `pending` too, see forgetChats())
 let persistLoaded = true; // this chat's rows have been read (or there is nothing to read)
 let persistLastAt = 0; // `at` is strictly increasing, so rows of the same millisecond still age in order
 let persistLoadGen = 0; // bumped by every read and clear, so an overtaken read puts nothing back
@@ -2547,6 +2567,51 @@ async function clearPersistedDb() {
     return removed;
 }
 
+/**
+ * Deletes the rows of every chat whose key passes match, for SillyTavern's deletion events: a deleted chat's rows would
+ * otherwise stay until the size limit pushed them out. The events do not wait for it (SillyTavern awaits its
+ * listeners); the database is not created for it when ⑤ never opened it.
+ */
+async function forgetChats(match) {
+    if (!persistAvailable || (!persistDb && !settings.persist)) return;
+    persistForgetting++;
+    try {
+        let changed = false;
+        for (const [id, row] of persistPending) {
+            if (!match(row.chat)) continue;
+            persistPending.delete(id);
+            changed = true;
+        }
+        if (persistChatKey !== null && match(persistChatKey)) { // the open chat's rows in memory, and a read still running
+            persistLoadGen++;
+            persistLoaded = true;
+            persistMem.clear();
+            persistMemBytes = 0;
+        }
+        const db = await openPersistDb();
+        if (!db) return;
+        const keys = [];
+        await eachKey(storeOf(db).index('chat').openKeyCursor(null, 'nextunique'), (cur) => { if (match(cur.key)) keys.push(cur.key); });
+        if (keys.length) {
+            const store = storeOf(db, 'readwrite');
+            for (const key of keys) store.delete(IDBKeyRange.bound(key + '\u0000', key + '\u0000\uffff')); // a row's id starts with its chat's key
+            await txDone(store.transaction);
+            changed = true;
+        }
+        if (changed) await measurePersistDb(db); // the usage is counted again (a row can be both stored and pending)
+    } catch (e) {
+        console.warn('[RegexPerf] ⑤ could not drop the results of a deleted chat', e);
+    } finally {
+        persistForgetting--;
+        statsDirty = true;
+    }
+}
+/** The match for forgetChats() of a SillyTavern deletion event's chat name (character chats: c:, group chats: g:). */
+const chatNamed = (prefix, name) => {
+    const tail = ':' + String(name).replace(/\.jsonl$/, '');
+    return (key) => key.startsWith(prefix) && key.endsWith(tail);
+};
+
 let measured = null; // last "Measure on this chat" result
 const rowMeasures = new Map(); // stat -> {with, without}
 
@@ -2707,29 +2772,43 @@ async function saveScript(ids, patch) {
     return true;
 }
 
+// The findings that depend on a script alone, per script info (a rebuild makes new infos): the panel lints on every
+// refresh, and only "missing g" depends on what the script met since.
+const lintFixed = new WeakMap();
+
 /** Lint findings for every active script: {rule, info, text, fix}, fix = {label, patch} where it is mechanical. */
 function lintRows() {
     if (!settings.lint) return [];
     const rows = [];
     for (const info of ensureInfo().map.values()) {
         const stat = stats.get(info.statKey);
-        const find = String(info.find ?? '');
         if (!info.flags.includes('g') && stat?.moreMatches >= 3) {
+            const find = String(info.find ?? '');
             const m = /^\/([\s\S]+)\/([a-z]*)$/i.exec(find);
             rows.push({ rule: 'missing-g', info, text: t`Matched more than once in a message, but without the g flag only the first match is replaced`, fix: { label: t`Add g`, patch: { findRegex: m ? `/${m[1]}/${m[2]}g` : `/${find}/g` } } });
         }
-        const bad = [...new Set(info.refs.filter(r => !r.ok).map(r => r.ref))];
-        if (bad.length) rows.push({ rule: 'group-ref', info, text: t`Group references the pattern cannot fill: ${bad.join(' ')}`, fix: null });
-        if (/\\\\[nrtsdwb]/.test(find)) rows.push({ rule: 'double-escape', info, text: t`Double escapes such as \\\\n in the pattern (a JSON copy): they match a backslash and a letter, not a newline`, fix: { label: t`Unescape`, patch: { findRegex: find.replace(/\\\\([nrtsdwb])/g, '\\$1') } } });
-        const compat = [];
-        if (/\(\?<[=!]/.test(info.source)) compat.push(t`lookbehind`);
-        if (info.flags.includes('v')) compat.push(t`the v flag`);
-        if (info.flags.includes('d')) compat.push(t`the d flag`);
-        const names = info.source.match(/\(\?<([^>=!][^>]*)>/g) ?? [];
-        if (new Set(names).size < names.length) compat.push(t`duplicate group names`);
-        if (compat.length) rows.push({ rule: 'browser-compat', info, text: t`Not supported by every browser: ${compat.join(', ')} (invalid in older browsers, such as Safari and iOS before 16.4 for lookbehind, 17 for the v flag and duplicate group names, 15 for the d flag, where the script does nothing)`, fix: null });
-        if (info.ids.length > 1) rows.push({ rule: 'duplicate', info, text: t`Several scripts share this pattern (${info.name}): one wrapper serves all of them, so ③ and ④ apply only when they suit every one`, fix: null });
+        let fixed = lintFixed.get(info);
+        if (!fixed) lintFixed.set(info, fixed = lintScript(info));
+        rows.push(...fixed);
     }
+    return rows;
+}
+
+/** The lint findings of one script that do not change while it stays as it is. */
+function lintScript(info) {
+    const rows = [];
+    const find = String(info.find ?? '');
+    const bad = [...new Set(info.refs.filter(r => !r.ok).map(r => r.ref))];
+    if (bad.length) rows.push({ rule: 'group-ref', info, text: t`Group references the pattern cannot fill: ${bad.join(' ')}`, fix: null });
+    if (/\\\\[nrtsdwb]/.test(find)) rows.push({ rule: 'double-escape', info, text: t`Double escapes such as \\\\n in the pattern (a JSON copy): they match a backslash and a letter, not a newline`, fix: { label: t`Unescape`, patch: { findRegex: find.replace(/\\\\([nrtsdwb])/g, '\\$1') } } });
+    const compat = [];
+    if (/\(\?<[=!]/.test(info.source)) compat.push(t`lookbehind`);
+    if (info.flags.includes('v')) compat.push(t`the v flag`);
+    if (info.flags.includes('d')) compat.push(t`the d flag`);
+    const names = info.source.match(/\(\?<([^>=!][^>]*)>/g) ?? [];
+    if (new Set(names).size < names.length) compat.push(t`duplicate group names`);
+    if (compat.length) rows.push({ rule: 'browser-compat', info, text: t`Not supported by every browser: ${compat.join(', ')} (invalid in older browsers, such as Safari and iOS before 16.4 for lookbehind, 17 for the v flag and duplicate group names, 15 for the d flag, where the script does nothing)`, fix: null });
+    if (info.ids.length > 1) rows.push({ rule: 'duplicate', info, text: t`Several scripts share this pattern (${info.name}): one wrapper serves all of them, so ③ and ④ apply only when they suit every one`, fix: null });
     return rows;
 }
 
@@ -2741,23 +2820,60 @@ async function confirmPopup(html) {
     return r === 1 || r === true;
 }
 
+// ---- What is on screen ----
+
+// The panel and the Regex lists are refreshed only while they are on screen. An IntersectionObserver reports it without
+// reading layout (offsetParent made the browser lay the page out on every refresh, during a stream too); a collapsed
+// drawer, a closed extensions panel and a part scrolled out of view are all off screen. Without the observer,
+// everything counts as on screen.
+const onScreen = new WeakSet();
+let screenWatch = null;
+let whenShown = () => {}; // set by bindUi(): draws what changed while it was hidden
+/** Watches el; isShown(el) stays false until the browser has reported it (the next frame). */
+function watchShown(el) {
+    if (typeof IntersectionObserver !== 'function') return;
+    screenWatch ??= new IntersectionObserver((entries) => {
+        let shown = false;
+        for (const e of entries) {
+            if (e.isIntersecting) {
+                onScreen.add(e.target);
+                shown = true;
+            } else {
+                onScreen.delete(e.target);
+            }
+        }
+        if (shown) whenShown();
+    });
+    screenWatch.observe(el);
+}
+const isShown = (el) => !screenWatch || onScreen.has(el);
+
 // ---- Cost chips in the Regex extension's own list ----
 
 const LIST_IDS = ['saved_regex_scripts', 'saved_scoped_scripts', 'saved_preset_scripts'];
-const observedLists = new WeakSet();
+const LIST_WATCH = Symbol('rpk.listWatch'); // a list's MutationObserver, kept on the list element
 const statById = new Map(); // script id -> its stat, for the chips
 let chipTimer = 0;
+let chipsDirty = false; // the stats or a list changed since the chips were drawn
 const listBoxes = () => LIST_IDS.map(id => document.getElementById(id)).filter(Boolean);
-/** Watches the Regex drawer's lists (SillyTavern rebuilds them) once they exist. */
+/** Watches the Regex drawer's lists once they exist: SillyTavern rebuilds their rows, and they scroll in and out of view. */
 function installListBadges() {
     for (const box of listBoxes()) {
-        if (observedLists.has(box)) continue;
-        observedLists.add(box);
-        new MutationObserver(() => {
-            if (!chipTimer) chipTimer = setTimeout(() => { chipTimer = 0; updateListBadges(); }, 50);
-        }).observe(box, { childList: true, subtree: true });
+        if (box[LIST_WATCH]) continue;
+        box[LIST_WATCH] = new MutationObserver(() => {
+            chipsDirty = true;
+            if (!chipTimer) chipTimer = setTimeout(() => { chipTimer = 0; refreshChips(); }, 50);
+        });
+        box[LIST_WATCH].observe(box, { childList: true, subtree: true });
+        watchShown(box);
     }
 }
+/** Draws the chips when something changed and a list is on screen (a hidden list is drawn when it shows). */
+function refreshChips() {
+    if (chipsDirty && settings.listBadges && listBoxes().some(isShown)) updateListBadges();
+}
+/** Drops the list observers' records of the chips' own edits: only SillyTavern's rebuilds call for a new pass. */
+const forgetChipEdits = () => { for (const box of listBoxes()) box[LIST_WATCH]?.takeRecords(); };
 /** The chip after a script's name: total ms, share of all regex time, and the marks of the table. */
 function chipText(r, total) {
     const parts = [`${fmtMs(r.totalMs)} ms`];
@@ -2772,8 +2888,10 @@ function chipText(r, total) {
     return parts.join(' · ');
 }
 function updateListBadges() {
+    chipsDirty = false;
     if (!settings.listBadges) {
         for (const el of document.querySelectorAll('.rpk-chip')) el.remove();
+        forgetChipEdits();
         return;
     }
     const total = [...stats.values()].reduce((acc, r) => acc + r.totalMs, 0);
@@ -2797,21 +2915,24 @@ function updateListBadges() {
             if (chip.title !== title) chip.title = title;
         }
     }
+    forgetChipEdits();
 }
 
 const COUNTERS = ['calls', 'totalMs', 'maxMs', 'replMs', 'matched', 'changed', 'skipped', 'hits', 'streamSkipped', 'bypass', 'htmlBypass', 'fast', 'incremental', 'seen', 'seenMatched', 'fused', 'broken', 'slowRuns', 'moreMatches', 'spike', 'spikes'];
 const FEATURES_OFF = { profiler: false, prefilter: false, memo: false, htmlMemo: false, persist: false, fastPath: false, breaker: false, adaptive: false };
 const CACHES_OFF = { profiler: false, memo: false, htmlMemo: false, persist: false, breaker: false, adaptive: false }; // per row: ② as set
 
-const MEASURE_CHUNK = 10; // messages formatted between two yields to the page
+// Formatting time between two yields to the page: a fixed count of messages made a long task of every few heavy
+// messages, and yielded more often than needed (each yield costs a timer turn without scheduler.yield()) for light ones.
+const MEASURE_SLICE_MS = 12;
 let measureBusy = false;
 let measurePass = false; // a measurement is formatting a message: ⑤ and ⑨ serve it but store nothing
 
 /**
  * Re-renders every message of the current chat as SillyTavern displays it, first with the features off, then with the
  * user's settings, and returns both times. With a stat, both passes run with the caches off and the second without
- * that pattern: {with, without}. Yields every MEASURE_CHUNK messages; the features are off through cfg only while a
- * message is formatted, so renders in between get the user's settings, and the stats are restored afterwards.
+ * that pattern: {with, without}. Yields every MEASURE_SLICE_MS of formatting; the features are off through cfg only
+ * while a message is formatted, so renders in between get the user's settings, and the stats are restored afterwards.
  */
 async function measureChat(without = null) {
     const { chat, messageFormatting } = ctx();
@@ -2824,6 +2945,7 @@ async function measureChat(without = null) {
         let total = 0;
         const before = stageSnap();
         let over16 = 0; // messages over a frame on their own
+        let slice = performance.now();
         for (let i = 0; i < chat.length; i++) {
             const m = chat[i];
             const text = m?.extra?.display_text ?? m?.mes; // what SillyTavern shows (a translation, say)
@@ -2843,7 +2965,10 @@ async function measureChat(without = null) {
             total += ms;
             if (ms > FRAME_BUDGET_MS) over16++;
             if (times) times.push({ i, len: (text?.length ?? 0) + (m?.extra?.reasoning?.length ?? 0), ms });
-            if (i % MEASURE_CHUNK === MEASURE_CHUNK - 1) await pause();
+            if (performance.now() - slice >= MEASURE_SLICE_MS) {
+                await pause();
+                slice = performance.now();
+            }
         }
         const after = stageSnap();
         const [regex, markdown, sanitize, hitMs, hits, hook] = after.map((v, k) => v - before[k]);
@@ -2876,6 +3001,7 @@ async function measureChat(without = null) {
         adaptiveLight = savedLight;
         conflicts.clear();
         for (const [k, c] of savedConflicts) conflicts.set(k, c);
+        conflictsRev++;
     }
     if (without) return { with: first.total, without: second.total };
     return {
@@ -2933,6 +3059,7 @@ function resetStats() {
     stats.clear();
     rowMeasures.clear();
     conflicts.clear();
+    conflictsRev++;
     statsSince = Date.now();
     persistStats.hits = persistStats.stores = 0;
     resetPipe();
@@ -3137,6 +3264,7 @@ function pipeBarHtml(p) {
 
 function renderPanel() {
     if (!ui) return;
+    panelDirty = false;
     const s = buildSummary();
     const c = s.counts;
     const lines = [];
@@ -3384,16 +3512,27 @@ function bindUi() {
         }
     });
 
-    // auto-refresh when the stats changed, at most every RENDER_MIN_MS, only while the drawer is open; the cost chips
-    // follow the same beat
+    // Auto-refresh when the stats changed, at most every RENDER_MIN_MS, of what is on screen: the panel's content and
+    // the cost chips each keep their own flag, so a hidden one is drawn as soon as it shows and costs nothing until then.
     const content = find('.inline-drawer-content');
+    watchShown(content);
+    const refresh = () => {
+        if (statsDirty) {
+            statsDirty = false;
+            panelDirty = chipsDirty = true;
+        }
+        if (document.hidden) return; // a background tab: drawn when it comes back
+        refreshChips();
+        if (panelDirty && isShown(content)) {
+            panelDirty = false;
+            requestAnimationFrame(renderPanel);
+        }
+    };
+    whenShown = refresh;
+    document.addEventListener('visibilitychange', refresh);
     setInterval(() => {
         installListBadges();
-        if (!statsDirty) return;
-        if (settings.listBadges) updateListBadges();
-        if (content.offsetParent === null) return;
-        statsDirty = false;
-        requestAnimationFrame(renderPanel);
+        refresh();
     }, RENDER_MIN_MS);
 }
 
@@ -3525,6 +3664,15 @@ eventSource.on(event_types.CHAT_CHANGED, () => {
 const flushNow = () => { if (persistPending.size) flushPersisted(); };
 globalThis.addEventListener?.('pagehide', flushNow);
 globalThis.document?.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') flushNow(); });
+// ⑤: a chat or a character SillyTavern deletes takes its stored results along (not awaited by the event)
+if (event_types.CHAT_DELETED) eventSource.on(event_types.CHAT_DELETED, (name) => { if (name) forgetChats(chatNamed('c:', name)); });
+if (event_types.GROUP_CHAT_DELETED) eventSource.on(event_types.GROUP_CHAT_DELETED, (id) => { if (id) forgetChats(chatNamed('g:', id)); });
+if (event_types.CHARACTER_DELETED) {
+    eventSource.on(event_types.CHARACTER_DELETED, (data) => {
+        const avatar = data?.character?.avatar;
+        if (avatar) forgetChats((key) => key.startsWith(`c:${avatar}:`));
+    });
+}
 eventSource.on(event_types.SETTINGS_UPDATED, markDirty);
 if (event_types.PRESET_CHANGED) eventSource.on(event_types.PRESET_CHANGED, markDirty);
 eventSource.on(event_types.APP_READY, () => {

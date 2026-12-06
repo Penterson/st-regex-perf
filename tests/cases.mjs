@@ -696,10 +696,11 @@ test('feature list 3 row 5: script info is rebuilt on events or a fingerprint ch
     assert.deepEqual(r.active, [2, 2, 1]);
 });
 
-test('feature list 1.4: "Measure on this chat" yields to the page between chunks of messages', async ({ each }) => {
+test('feature list 1.4: "Measure on this chat" yields to the page while it runs', async ({ each }) => {
     const r = (await each('measureAsync', null, { variants: ['current'] })).current;
     assert.match(r.text, /^This chat \(120 messages\)/);
-    assert.ok(r.ticks >= 20, `the page ran ${r.ticks} timer ticks during the measurement (2 passes of 12 chunks)`);
+    assert.ok(r.ticks >= 2, `the page ran ${r.ticks} timer ticks around the measurement`);
+    assert.ok(r.maxGap < 100, `the longest stretch without a turn: ${r.maxGap} ms (a light chat needs few yields; heavy messages: see measureSlices)`);
 });
 
 test('feature list 1.3: ⑤ usage is kept as rows are stored and dropped, and matches a scan of the database', async ({ each }) => {
@@ -1206,4 +1207,33 @@ test('text that ends up in the panel\'s HTML is escaped: the name filter, a tran
     assert.deepEqual(r.offAttributes, ['class', 'title']);
     assert.equal(r.injected, false);
     assert.equal(r.empty, 'No script name contains "<b id=rpk_probe>".');
+});
+
+// ---- 0.5.6 ----
+
+test('cost chips: their own edits do not wake the list observer; nothing is redrawn off screen, and each part is drawn as soon as it shows', async ({ each }) => {
+    const r = (await each('chipRefresh', null, { variants: ['current'] })).current;
+    assert.equal(r.chips, 20, 'a chip per script');
+    assert.ok(r.busy.passes <= 7, `chip passes in 2.1 s of changing stats: ${r.busy.passes} (the refresh beat gives about 5; when the chips' own edits woke the observer, about 30)`);
+    assert.equal(r.busy.layoutReads, 0, 'no offsetParent read');
+    const { passes, layoutReads, panelWrites, runsUnchanged } = r.hidden;
+    assert.deepEqual({ passes, layoutReads, panelWrites, runsUnchanged }, { passes: 0, layoutReads: 0, panelWrites: 0, runsUnchanged: true }, 'off screen: no chip pass, no layout read, the panel untouched');
+    assert.ok(r.panelUpdated && r.panelShownMs < 400, `the panel is drawn when it shows: ${r.panelShownMs} ms`);
+    assert.ok(r.chipsUpdated && r.chipsShownMs < 400, `the chips are drawn when the list shows: ${r.chipsShownMs} ms`);
+});
+
+test('"Measure on this chat" yields by time: with 20 ms messages the page gets a turn after every message, not every tenth', async ({ each }) => {
+    const r = (await each('measureSlices', null, { variants: ['current'] })).current;
+    assert.match(r.text, /^This chat \(12 messages\)/);
+    assert.ok(r.ticks >= 18, `the page ran ${r.ticks} timer turns during 2 passes of 12 messages (a yield every tenth message gave about 3)`);
+    assert.ok(r.maxGap < 120, `the longest stretch without a turn: ${r.maxGap} ms (ten 20 ms messages made over 200 ms)`);
+});
+
+test('⑤ follows SillyTavern\'s deletions: a deleted chat, group chat or character takes its saved results along, without holding the event', async ({ each }) => {
+    const r = (await each('persistDeleted', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.before, { keep: 2, solo: 2, group: 2, owned: 2 });
+    assert.deepEqual(r.after, { keep: 2, solo: 0, group: 0, owned: 0 });
+    assert.ok(r.pendingAfterEmit >= 1, `the deletion was still running when the event returned (pending ${r.pendingAfterEmit})`);
+    assert.equal(r.openChatEntries, 0, 'the open chat was the deleted character\'s: its rows in memory went too');
+    assert.deepEqual([r.usage.dbRows, r.usage.dbBytes], [r.usage.scanRows, r.usage.scanBytes], 'the usage figures match a scan of the database');
 });

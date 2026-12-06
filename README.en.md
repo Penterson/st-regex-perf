@@ -81,11 +81,12 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
   - **The shares of a display render's stages** (regex / markdown / sanitize / cache lookups) with ⑨'s reuse count and saving; the bar under the summary draws the same shares.
   - **Stutter** (with the option on): frames late during a generation and freezes over 100 ms, tasks over 50 ms and how many of them during a generation, and how much of those tasks was display rendering (the rest: SillyTavern's DOM work, other extensions, this extension's own storage and panel work). How long opening the chat rendered is shown regardless.
   - When regex is under 2%, it says that ②③④ have little to save here.
+- The panel redraws every 0.5 s while the stats change, and only while it is on screen: closed or scrolled out of view, it waits and is drawn as soon as it shows again. A background tab draws nothing.
 - Each feature is described under its checkbox, and the table's columns and badges under **How to read the table**.
 
 ### Measuring
 
-- **Measure on this chat** re-renders the current chat once with the features off and once on, and shows the time actually saved. It runs in small steps (10 messages at a time), so the page stays usable; the measurement does not show up in the stats, and ⑤ and ⑨ store nothing for the messages it renders.
+- **Measure on this chat** re-renders the current chat once with the features off and once on, and shows the time actually saved. It pauses every 12 ms or so of rendering to let the browser handle input and paint, so the page stays usable even through heavy messages; the measurement does not show up in the stats, and ⑤ and ⑨ store nothing for the messages it renders.
 - Under the result (and in the text report) it lists the 5 slowest messages with the features off (index, length, ms) and gives a **verdict**:
   - the stage shares of the render with the features off;
   - how the number of messages taking more than a frame (16.7 ms) on their own changed;
@@ -122,7 +123,7 @@ Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the 
 
 - `/regexperf` shows the report in a popup. `/regexperf text` returns it as text. `/regexperf json` and `/regexperf csv` return data (JSON: the whole report, CSV: the table). The panel's JSON and CSV buttons copy the same to the clipboard.
 - `/regexperf reset` resets the stats. `/regexperf measure` runs "Measure on this chat". `/regexperf off <script name>` turns a script off (exact name, else the only one containing it); another script sharing its find pattern stays on.
-- With **Show each script's cost in the Regex extension's list** (Limits, on by default) a chip after each script name in SillyTavern's own Regex drawer shows its total ms, share of all regex time and the marks of the table, so cost is visible while you reorder and toggle scripts.
+- With **Show each script's cost in the Regex extension's list** (Limits, on by default) a chip after each script name in SillyTavern's own Regex drawer shows its total ms, share of all regex time and the marks of the table, so cost is visible while you reorder and toggle scripts. The chips are updated only while the list is on screen: with the Regex drawer closed they cost nothing.
 
 ### Limits and settings
 
@@ -166,7 +167,7 @@ No SillyTavern core file is modified.
 ## Caveats
 
 - This extension runs arbitrary JS. All of it is in `index.js`; read it before installing. Nothing is sent anywhere.
-- ⑤ writes the results kept in memory 200 ms later and once more when the tab is hidden or closed; a tab killed at that very moment can lose the last few, which are computed again next time. It stores in the browser's IndexedDB (site data of this SillyTavern address): chat files do not grow, and nothing is shared with another browser or device. "Clear saved results (this chat)" removes this chat's rows and what older versions wrote into the chat file. Rows of a deleted chat stay until the size limit pushes them out.
+- ⑤ writes the results kept in memory 200 ms later and once more when the tab is hidden or closed; a tab killed at that very moment can lose the last few, which are computed again next time. It stores in the browser's IndexedDB (site data of this SillyTavern address): chat files do not grow, and nothing is shared with another browser or device. "Clear saved results (this chat)" removes this chat's rows and what older versions wrote into the chat file. Deleting a chat, a group chat or a character in SillyTavern deletes its rows too; the rows of a renamed chat stay until the size limit pushes them out.
 - ⑤ and ⑨ do not store a message that a script using `{{random}}`, `{{time}}`, `{{getvar}}` and the like **matched** (its value may differ per render, so it is computed every time). Script changes, name, persona and group changes, message depth (min/max depth) and the markdown-related User Settings are picked up automatically.
 - The HTML ⑨ stores includes what other extensions' **AFTER_REGEX hooks** and **BEFORE_REGEX hooks of a later order** did to that message; on a hit those hooks, and an AFTER_MARKDOWN hook of order 0 registered before this one, see the three-character placeholder (hooks after AFTER_MARKDOWN run again). After turning such an extension on or off, toggle ⑨ off and on once (which clears the memory cache) or press "Clear saved results".
 - Long tasks among the stutter figures are counted only where `PerformanceObserver` offers them (Chromium-based browsers). The frame sampler works everywhere. The JSON report keeps the key `felt`.

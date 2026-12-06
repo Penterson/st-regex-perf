@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.6 — 2026-12-06
+
+Why this release: a performance review of 0.5.5 found the panel and the Regex list's cost chips working while nobody could see them, and "Measure on this chat" yielding by a count of messages instead of by time. The figures below are from headless Chrome in the test harness, before the change.
+
+### Performance
+
+- The cost chips no longer wake their own list observer. Each pass rewrote the chips' text, the observer took that for SillyTavern rebuilding the list and asked for another pass 50 ms later, so while the stats kept changing the chips were redrawn about every 50 ms instead of on the 0.5 s refresh beat with 40 scripts and the list on screen: 30 passes in 2 s, 4 now. The chips' own edits are now dropped from the observer's queue.
+- The panel and the chips are refreshed only while they are on screen, as an IntersectionObserver reports it. A closed panel kept its "stats changed" flag, so every 0.5 s the chips were worked out again and `offsetParent` made the browser lay the page out, idle or not (11 chip passes and 11 layout reads in 5 idle seconds, none now). A hidden panel or list is drawn as soon as it shows; a background tab draws nothing.
+- "Measure on this chat" gives the page a turn every 12 ms of rendering instead of every 10 messages: heavy messages no longer make one long task of every ten (with 20 ms messages, 200 ms without a turn), and light ones no longer pay a yield every ten (a timer turn of at least 4 ms where `scheduler.yield()` is missing).
+- Lint keeps the findings that depend on a script alone with the script's info instead of working them out on every panel refresh. Order conflicts are indexed once per change instead of scanned once per table row and per chip.
+- The name filter still redraws the table on every keystroke: with 60 rows that took 0.7 ms (1.9 ms at most), so a delay would only make it feel slower.
+
+### Storage
+
+- ⑤: deleting a chat, a group chat or a character in SillyTavern (CHAT_DELETED, GROUP_CHAT_DELETED, CHARACTER_DELETED) deletes its saved results at once, the open chat's copy in memory included; they used to stay until the size limit pushed them out. SillyTavern does not wait for it, and the database is not created for it where ⑤ never used it. The JSON's `memo.persist.pending` counts a deletion under way.
+
+### Tests
+
+- 3 cases (113): the chips' passes while the stats change and while off screen, the panel and the chips drawn as soon as they show, the measurement's turns with 20 ms messages, the three deletion events. The test of the measurement's turns on a light chat now checks the longest stretch without a turn (such a chat needs a yield or two at most). The chip tests pin the Regex lists on screen: in the harness they sit under the panel, which grows as its table fills.
+
 ## 0.5.5 — 2026-11-11
 
 Why this release: an audit of 0.5.4 against the code, the READMEs and SillyTavern's pinned sources found thirteen defects and three small inconsistencies, and fixing them turned up one more defect. Each is fixed, with a test. The lean pass below ships with it.
