@@ -289,6 +289,7 @@
     position: sticky;
     top: 0;
     background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.6));
+    backdrop-filter: blur(12px); /* a theme's tint can be see-through: the rows below would show in the title */
 }
 
 .regex-perf-kit .rpk-table th[title] {
@@ -333,6 +334,11 @@
     }
 }
 
+/* a script turned off, edited or removed since it ran: its figures stay until the stats are reset */
+.regex-perf-kit .rpk-past td {
+    opacity: 0.55;
+}
+
 /* the script that takes half or more of the time */
 .regex-perf-kit .rpk-hot td {
     font-weight: 600;
@@ -373,6 +379,7 @@
         left: 0;
         z-index: 1;
         background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.6));
+        backdrop-filter: blur(12px);
     }
 
     .regex-perf-kit .rpk-table thead .rpk-col-name {
@@ -433,12 +440,28 @@
     max-height: 70vh;
 }
 
-/* cost chips in the Regex extension's own list */
+/* cost chips in the Regex extension's own list: in a narrow one the chip gives way to the script's name, whose width
+   SillyTavern takes from what is left (.flex1) */
+.regex_script_name:has(+ .rpk-chip) {
+    flex-basis: auto;
+}
+
 .rpk-chip {
+    flex: 0 1000 auto;
+    min-width: 3.5em;
+    overflow: hidden;
+    text-overflow: ellipsis;
     margin-left: 0.4em;
     font-size: 0.8em;
     opacity: 0.75;
     white-space: nowrap;
+}
+
+/* the controls in ⑧'s toast */
+#toast-container :is(.rpk-undo, .rpk-open) {
+    margin-left: 0.5em;
+    text-decoration: underline;
+    cursor: pointer;
 }
 
 /* lint */

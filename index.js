@@ -15,11 +15,11 @@ import { regexFromString } from '../../../utils.js';
 // without building one (the chat, the streaming processor).
 import * as st from '../../../../script.js';
 
-const { RegexProvider, getRegexScripts, getScriptsByType, SCRIPT_TYPES } = engine;
+const { RegexProvider, getScriptsByType, SCRIPT_TYPES } = engine;
 const EXTRA_KEY = 'regex_perf_cache'; // where versions before 0.5.0 kept ⑤'s results in the chat file ("Clear saved results" removes them)
 const ctx = () => SillyTavern.getContext();
 // Fixed for the session; live state (chat, names, streaming) is read through ctx().
-const { t, translate, extensionSettings, eventSource, event_types, getCurrentLocale, addLocaleData, saveSettingsDebounced } = ctx();
+const { t, translate, extensionSettings, powerUserSettings, eventSource, event_types, getCurrentLocale, addLocaleData, saveSettingsDebounced } = ctx();
 
 // ---- Settings ----
 
@@ -31,41 +31,40 @@ const MB = 1048576;
 
 /**
  * Every setting in one table: its default, its kind (a switch, or a whole number held to [min, max]), its checkbox
- * where that is not #rpk_<key>, what it needs from SillyTavern ('hooks': the MessageFormatter hooks, 'markdown':
- * their AFTER_MARKDOWN stage; without it the checkbox is disabled) and the feature it is an option of (under: its
- * checkbox is dimmed while that one is off). Saved settings are repaired against it when the extension loads,
- * "Reset settings" restores it, and the panel's controls are bound from it.
+ * where that is not #rpk_<key>, whether it needs SillyTavern's MessageFormatter hooks (its checkbox is disabled without
+ * them) and the feature it is an option of (under: its checkbox is dimmed while that one is off). Saved settings are
+ * repaired against it when the extension loads, "Reset settings" restores it, and the panel's controls are bound from it.
  */
 const SETTINGS = {
     profiler: { def: true }, // ①
     profilerSampling: { def: deviceMemory > 0 && deviceMemory <= 4, under: 'profiler' }, // ① past 1000 runs of a script, time 1 in 8
     timeReplacer: { def: true, under: 'profiler' }, // ① the Replacer column
-    adaptive: { def: true, needs: 'markdown', under: 'profiler' }, // ① time 1 run in 64 once regex is a negligible share of the render
+    adaptive: { def: true, hooks: true, under: 'profiler' }, // ① time 1 run in 64 once regex is a negligible share of the render
     frameStats: { def: false }, // ① stutter counters (late frames, long tasks)
     prefilter: { def: true }, // ②
     memo: { def: true }, // ③
-    memoStatic: { def: true, needs: 'hooks', under: 'memo' }, // ③ also scripts whose only macros are {{user}} {{char}} {{persona}} {{group}}
+    memoStatic: { def: true, hooks: true, under: 'memo' }, // ③ also scripts whose only macros are {{user}} {{char}} {{persona}} {{group}}
     memoPostHoc: { def: true, under: 'memo' }, // ③ also inputs with macro syntax outside the matched text
     memoHashKeys: { def: false }, // ③ keyed by hash64(input) + length instead of the input
     memoMaxEntries: { def: 3000, min: 0, max: 1e6 },
     memoMaxLen: { def: 20000, min: 0, max: 1e7 },
     memoMaxMB: { def: byMemory(16, 32, 64), min: 0, max: 4096 },
     streamingSkip: { def: true, id: 'rpk_streaming' }, // ④
-    streamingThrottle: { def: false, id: 'rpk_stream_throttle', needs: 'hooks', under: 'streamingSkip' }, // ④ compromise mode
+    streamingThrottle: { def: false, id: 'rpk_stream_throttle', hooks: true, under: 'streamingSkip' }, // ④ compromise mode
     streamingThrottleMs: { def: 500, min: 50, max: 60000 },
-    streamingIncremental: { def: true, needs: 'hooks', under: 'streamingThrottle' }, // ④ compromise: line-local scripts run on the new lines only
-    streamingParagraphCache: { def: true, needs: 'markdown', under: 'streamingThrottle' }, // ④ compromise: markdown and sanitizing on the last paragraph only
-    persist: { def: true, needs: 'hooks' }, // ⑤
+    streamingIncremental: { def: true, hooks: true, under: 'streamingThrottle' }, // ④ compromise: line-local scripts run on the new lines only
+    streamingParagraphCache: { def: true, hooks: true, under: 'streamingThrottle' }, // ④ compromise: markdown and sanitizing on the last paragraph only
+    persist: { def: true, hooks: true }, // ⑤
     persistMaxLen: { def: 60000, min: 0, max: 1e8 },
     persistDbMaxMB: { def: 64, min: 1, max: 4096 }, // ⑤ all chats together
     fastPath: { def: true }, // ⑥
-    fastPathStatic: { def: true, needs: 'hooks', under: 'fastPath' }, // ⑥ also replacements whose only macros are the static ones
+    fastPathStatic: { def: true, hooks: true, under: 'fastPath' }, // ⑥ also replacements whose only macros are the static ones
     fuse: { def: false }, // ⑦ changes the result: off by default
     fuseLen: { def: 20000, min: 1000, max: 1e7 },
     breaker: { def: false }, // ⑧
     breakerMs: { def: 500, min: 50, max: 60000 },
     breakerCount: { def: 3, min: 1, max: 100 },
-    htmlMemo: { def: true, needs: 'markdown' }, // ⑨
+    htmlMemo: { def: true, hooks: true }, // ⑨
     htmlMemoMaxEntries: { def: 2000, min: 0, max: 1e6 },
     htmlMemoMaxMB: { def: byMemory(8, 16, 32), min: 0, max: 4096 },
     autoMeasure: { def: false },
@@ -159,25 +158,35 @@ function fault(where, e) {
     statsDirty = true;
 }
 
-// True from a generation's start to GENERATION_ENDED / STOPPED (see startGeneration()); without those events, always.
+// True from a generation's start to GENERATION_ENDED / STOPPED (see startGeneration()).
 // It starts at GENERATION_AFTER_COMMANDS: a slash command typed in the chat box emits GENERATION_STARTED and no end.
-const START_EVENT = event_types.GENERATION_AFTER_COMMANDS ?? event_types.GENERATION_STARTED;
-let generating = !(START_EVENT && event_types.GENERATION_ENDED && event_types.GENERATION_STOPPED);
+let generating = false;
 
-// script.js exports the processor: read without building getContext() per display script
-const exportsStream = 'streamingProcessor' in st;
 /** The streaming processor while a stream is live, else null. */
 function liveStream() {
-    if (!generating) return null;
-    const sp = exportsStream ? st.streamingProcessor : ctx().streamingProcessor;
+    const sp = generating ? st.streamingProcessor : null;
     return sp && !sp.isFinished && !sp.isStopped ? sp : null;
 }
 
 // SillyTavern's macro syntax: {{...}} and the legacy <USER> <BOT> <CHAR> <GROUP> <CHARIFNOTGROUP> markers.
 const MACRO = /{{|<(?:user|bot|char(?:ifnotgroup)?|group)>/i;
 // Macros whose value holds for a whole message render (and their legacy markers): scripts using only these are
-// memoized per value set; any other macro keeps a script out of ③.
-const STATIC_MACRO = /{{(?:user|char|persona|group)}}|<(?:user|bot|char|group)>/gi;
+// memoized per value set; any other macro keeps a script out of ③. {{persona}} gives the persona's description with its
+// own macros evaluated: while that holds any other macro ({{random}}, {{time}}, {{getvar}}), it changes like them.
+const STATIC_MACROS = /{{(?:user|char|persona|group)}}|<(?:user|bot|char|group)>/gi;
+const STATIC_BUT_PERSONA = /{{(?:user|char|group)}}|<(?:user|bot|char|group)>/gi;
+let staticMacro = STATIC_MACROS; // the one that holds for the current persona, see checkMacros()
+let personaSeen;
+let macroEngine; // SillyTavern's macro engine setting: the new one unescapes braces, the old one does not
+/** Follows what macros depend on besides the names; true when what is kept of the scripts' results no longer holds. */
+function checkMacros() {
+    const { persona_description: persona, experimental_macro_engine: engine } = powerUserSettings ?? {};
+    if (persona === personaSeen && engine === macroEngine) return false;
+    const was = [staticMacro, macroEngine];
+    [personaSeen, macroEngine] = [persona, engine];
+    staticMacro = MACRO.test(String(persona ?? '').replace(STATIC_MACROS, '')) ? STATIC_BUT_PERSONA : STATIC_MACROS;
+    return staticMacro !== was[0] || macroEngine !== was[1];
+}
 
 // SillyTavern's macro engine also turns \{ and \} into { and } in everything it is given, macros or not.
 const ESCAPED_BRACE = /\\[{}]/;
@@ -204,7 +213,7 @@ const hasEscapedBrace = testLast(ESCAPED_BRACE);
 function macrosIn(args) {
     let found = 0;
     for (let k = 0; found < 2 && typeof args[k] !== 'number'; k++) { // the match's offset follows the groups
-        if (args[k] && MACRO.test(args[k])) found = MACRO.test(args[k].replace(STATIC_MACRO, '')) ? 2 : 1;
+        if (args[k] && MACRO.test(args[k])) found = MACRO.test(args[k].replace(staticMacro, '')) ? 2 : 1;
     }
     return found;
 }
@@ -221,9 +230,11 @@ const HEX = /^[0-9a-fA-F]+$/;
 const ASCII_LETTER = /[a-zA-Z]/;
 const BAIL = Symbol('bail');
 const BRACE_QUANT = /^\{(\d+)(,(\d*))?\}/;
-const GROUP_PREFIX = /^(?:<?[=!]|[a-z]*(?:-[a-z]*)?:)/; // after "(?": a lookaround or a modifier group
+const GROUP_PREFIX = /^(?:<?[=!]|[a-z]*(?:-[a-z]*)?:)/; // after "(?": a lookaround, a modifier group, or the ":" of a plain one
 const MATCH_MACRO = /{{match}}/gi; // $0, as runRegexScript() reads it
 const escapeRe = (s) => s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+
+// ---- Pattern parser ----
 
 /** The quantifier at source[i], lazy '?' included: {min, max, len} or null. */
 function quantAt(source, i) {
@@ -248,11 +259,153 @@ function classEnd(source, i) {
     }
     return j;
 }
+/** A pattern's capturing groups: how many, and whether one has a name. */
+function countGroups(source) {
+    let count = 0;
+    let named = false;
+    for (let i = 0; i < source.length; i++) {
+        if (source[i] === '\\') {
+            i++;
+        } else if (source[i] === '[') {
+            i = classEnd(source, i);
+        } else if (source[i] === '(') {
+            const name = /^\?<[^=!]/.test(source.slice(i + 1, i + 4));
+            if (name || source[i + 1] !== '?') count++;
+            named ||= name;
+        }
+    }
+    return { count, named };
+}
 
-// ② Literal presence per input: each literal (or case-insensitive check) gets an id and an input's answers are kept by
+/**
+ * Parses a valid pattern, as V8 reads it, into alternatives of sequences of {atom, q}; q = {min, max} or null.
+ * atom.kind: 'char' (one character: lit when it is a literal, else null; len: its least UTF-16 units; src), 'group'
+ * {alts, look, mods, src} (look: a lookaround; mods: a modifier group, (?s:...)), 'edge' (^ $), 'bound' (\b \B) or
+ * 'back' (a backreference). Throws BAIL on syntax it does not read (the v flag's classes).
+ */
+function parseRegex(source, flags) {
+    const u = flags.includes('u');
+    const n = source.length;
+    let i = 0;
+    let groups = null; // \1, \12 and \k<n> are read by the groups there are
+    const char = (start, lit = null) => ({ kind: 'char', lit, len: lit?.length ?? 1, src: source.slice(start, i) });
+    const skipPast = (end) => {
+        i = source.indexOf(end, i) + 1;
+        if (!i) throw BAIL;
+    };
+    const escape = (start) => { // source[start] is the backslash, source[i] what it escapes
+        const c = source[i++];
+        if (c === undefined) throw BAIL;
+        if (c === 'b' || c === 'B') return { kind: 'bound' };
+        if ('dDwWsS'.includes(c)) return char(start);
+        if (c >= '0' && c <= '9') {
+            const digits = /^\d+/.exec(source.slice(i - 1, i + 9))[0];
+            if (c !== '0' && (u || Number(digits) <= (groups ??= countGroups(source)).count)) {
+                i += digits.length - 1;
+                return { kind: 'back' };
+            }
+            if (c >= '8') return char(start, c);
+            i += /^(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/.exec(digits)[0].length - 1; // an octal escape (\12 is a newline)
+            return char(start);
+        }
+        if (c === 'k' && (u || (groups ??= countGroups(source)).named)) {
+            skipPast('>');
+            return { kind: 'back' };
+        }
+        if (u && 'pPu'.includes(c) && source[i] === '{') { // \p{..} \u{..}
+            const open = i;
+            skipPast('}');
+            if (!/^\{[\w=]+\}$/.test(source.slice(open, i))) throw BAIL;
+            return char(start);
+        }
+        const hex = HEX_DIGITS[c]; // \uXXXX \xXX; without the digits (and u) it is the letter itself
+        const digits = hex ? source.slice(i, i + hex) : '';
+        if (hex && digits.length === hex && HEX.test(digits)) {
+            i += hex;
+            if (u && /^d[89ab]/i.test(digits) && /^\\ud[c-f][\da-f]{2}/i.test(source.slice(i, i + 6))) i += 6; // with u, the two halves are one character
+            return char(start);
+        }
+        if (c === 'c') {
+            if (ASCII_LETTER.test(source[i] ?? '')) {
+                i++;
+                return char(start);
+            }
+            i--; // no control letter: the backslash is itself, and the c comes next
+            return { kind: 'char', lit: '\\', len: 1, src: '\\\\' };
+        }
+        return char(start, CONTROL_ESCAPES[c] ?? c); // \n \t \r \f \v, or an escaped character
+    };
+    const group = (start) => {
+        let look = false;
+        let mods = false;
+        if (source[i] === '?') {
+            i++;
+            const m = GROUP_PREFIX.exec(source.slice(i, i + 16));
+            if (m) {
+                i += m[0].length;
+                look = !m[0].endsWith(':');
+                mods = !look && m[0] !== ':';
+            } else { // (?<name>
+                skipPast('>');
+            }
+        }
+        const alts = alternation();
+        if (source[i++] !== ')') throw BAIL;
+        return { kind: 'group', alts, look, mods, src: source.slice(start, i) };
+    };
+    const atom = () => {
+        const start = i;
+        const c = source[i++];
+        if (c === '\\') return escape(start);
+        if (c === '(') return group(start);
+        if (c === '^' || c === '$') return { kind: 'edge' };
+        if (c === '[') {
+            i = classEnd(source, start) + 1;
+            return char(start);
+        }
+        if (c === '.' || c === '{') return char(start); // a '{' that starts no quantifier is itself: it only ends a run of literals
+        if (u && c >= '\uD800' && c <= '\uDBFF' && source[i] >= '\uDC00' && source[i] <= '\uDFFF') i++; // with u, a surrogate pair is one character
+        return char(start, source.slice(start, i));
+    };
+    const sequence = () => {
+        const items = [];
+        while (i < n && source[i] !== '|' && source[i] !== ')') {
+            const a = atom();
+            const q = quantAt(source, i);
+            if (q) i += q.len;
+            items.push({ atom: a, q });
+        }
+        return items;
+    };
+    const alternation = () => {
+        const alts = [sequence()];
+        while (source[i] === '|') {
+            i++;
+            alts.push(sequence());
+        }
+        return alts;
+    };
+    if (flags.includes('v')) throw BAIL;
+    const alts = alternation();
+    if (i < n) throw BAIL;
+    return alts;
+}
+/** parseRegex(), or null where it bails or the groups are nested too deep for it. */
+function tryParse(source, flags) {
+    try {
+        return parseRegex(source, flags);
+    } catch (e) {
+        if (e !== BAIL && !(e instanceof RangeError)) throw e;
+        return null;
+    }
+}
+
+// ---- ② Literals of a pattern ----
+
+// Literal presence per input: each literal (or case-insensitive check) gets an id and an input's answers are kept by
 // id, so a string flowing through every script is scanned once per literal. With keep (displayed messages, which
 // re-render) the litCacheMax() most recent inputs are remembered.
-const litCacheMax = () => Math.max(256, 2 * (st.chat?.length ?? 0)); // it grows with the chat
+const litCacheMax = () => Math.max(256, 2 * st.chat.length); // it grows with the chat
 const litIds = new Map(); // literal or "\0source/flags" -> id
 const litCache = new Map(); // input -> answers by id
 let litIn = null;
@@ -282,28 +435,23 @@ const clearLitCache = () => {
 };
 
 /**
- * Parses a pattern once. Every match contains, for each of terms, at least one of its literals (a one-literal term is
- * a mandatory run, a longer one an alternation) and is at least minLen UTF-16 units long; test(str, keep) checks both.
- * needles is the single best term, or null with a NEEDLE_REASONS code in reason.
- * Conservative: classes, escapes, backreferences, lookarounds and modifier groups contribute no literal, and patterns
+ * What every match of a pattern contains: at least one of the literals of each of terms (a one-literal term is a
+ * mandatory run, a longer one an alternation), in at least minLen UTF-16 units; test(str, keep) checks both. needles is
+ * the single best term, or null with a NEEDLE_REASONS code in reason.
+ * Conservative: classes, hex escapes, backreferences, lookarounds and modifier groups contribute no literal, and patterns
  * with the v flag or a case modifier ((?i:), (?-i:)) get nothing at all.
  * @param {string} source RegExp.source
  * @param {string} flags RegExp.flags
+ * @param {object[][] | null} [parsed] tryParse() of them
  * @returns {{needles: string[] | null, reason: string | null, terms: string[][], minLen: number, test: ((str: string, keep?: boolean) => boolean) | null}}
  */
-export function extractNeedle(source, flags) {
-    const u = flags.includes('u');
-    const n = source.length;
-    let i = 0;
+export function extractNeedle(source, flags, parsed = tryParse(source, flags)) {
+    // V8 13.x has been seen to match literals outside a (?i:) group case-insensitively after many regexes ran in the
+    // page, against the spec: such patterns are left to the engine.
+    const refused = flags.includes('v') ? 'v-flag' : /\(\?[a-z-]*i[a-z-]*:/.test(source) ? 'case-modifier' : parsed ? null : 'syntax';
+    if (refused) return { needles: null, reason: refused, terms: [], minLen: 0, test: null };
     let lits = 0; // literal characters outside lookarounds and modifier groups
     let opaqueLits = 0; // literal characters inside them
-    let opaque = 0; // depth inside such groups
-
-    const quant = () => {
-        const q = quantAt(source, i);
-        if (q) i += q.len;
-        return q;
-    };
 
     // A needle set is better if its shortest needle is longer, then if it has fewer needles.
     const score = (set) => Math.min(...set.map(s => s.length));
@@ -314,97 +462,9 @@ export function extractNeedle(source, flags) {
         return sa > sb || (sa === sb && a.length < b.length);
     };
 
-    // {lit, len} for a literal character, {group, opaque, zero} for a group (zero: a lookaround), {lit: null, len}
-    // otherwise; len is the least number of UTF-16 units the atom matches.
-    const one = { lit: null, len: 1 };
-    const none = { lit: null, len: 0 };
-    const atom = () => {
-        const c = source[i];
-        if (c === '\\') {
-            const nx = source[i + 1];
-            i += 2;
-            if (nx === undefined) return none;
-            if ('dDwWsS'.includes(nx)) return one; // classes
-            if (nx === 'b' || nx === 'B') return none; // boundaries
-            if (nx >= '0' && nx <= '9') { // backreference or (without u) a legacy octal escape: take every digit
-                while (source[i] >= '0' && source[i] <= '9') i++;
-                return none;
-            }
-            if ('pPku'.includes(nx) && (source[i] === '{' || source[i] === '<')) { // \p{..} \u{..} \k<..>
-                if (!u && nx !== 'k') return literal(nx); // without u, the letter itself; a {..} after it is a quantifier
-                const e = source.indexOf(source[i] === '<' ? '>' : '}', i + 1); // skip the argument
-                if (e !== -1) {
-                    if (/[|()[\]\\]/.test(source.slice(i + 1, e))) throw BAIL; // without u these are literals around real syntax
-                    i = e + 1;
-                }
-                return nx === 'k' ? none : one;
-            }
-            const hex = HEX_DIGITS[nx]; // \uXXXX \xXX: skip the digits; without them (and u) it is the letter itself
-            if (hex) {
-                const digits = source.slice(i, i + hex);
-                if (digits.length === hex && HEX.test(digits)) {
-                    i += hex;
-                    return one;
-                }
-                return u ? one : literal(nx);
-            }
-            if (nx === 'c') {
-                if (ASCII_LETTER.test(source[i] ?? '')) i++;
-                return one;
-            }
-            return literal(CONTROL_ESCAPES[nx] ?? nx); // \n \t \r \f \v, or an escaped character
-        }
-        if (c === '[') {
-            i = classEnd(source, i) + 1;
-            return one;
-        }
-        if (c === '(') {
-            i++;
-            let hidden = false; // lookarounds and modifier groups contribute no literal
-            let zero = false;
-            if (source[i] === '?') {
-                i++;
-                if (source[i] === ':') {
-                    i++;
-                } else if (source[i] === '<' && source[i + 1] !== '=' && source[i + 1] !== '!') { // (?<name>
-                    const e = source.indexOf('>', i);
-                    i = e === -1 ? n : e + 1;
-                } else { // (?= (?! (?<= (?<! lookarounds, (?i: (?-s: modifiers
-                    hidden = true;
-                    const m = GROUP_PREFIX.exec(source.slice(i, i + 16));
-                    zero = !!m && !m[0].endsWith(':');
-                    i += m ? m[0].length : 0;
-                }
-            }
-            if (hidden) opaque++;
-            const group = alternation();
-            if (hidden) opaque--;
-            if (source[i] !== ')') throw BAIL;
-            i++;
-            return { group, opaque: hidden, zero };
-        }
-        if (c === '^' || c === '$') {
-            i++;
-            return none;
-        }
-        if (c === '.' || c === '{') { // a '{' that is not a quantifier is a literal without u: break the run anyway
-            i++;
-            return one;
-        }
-        const start = i;
-        const pair = u && c >= '\uD800' && c <= '\uDBFF' && source[i + 1] >= '\uDC00' && source[i + 1] <= '\uDFFF';
-        i += pair ? 2 : 1;
-        return literal(source.slice(start, i)); // with u, a surrogate pair is one character
-    };
-    const literal = (lit) => {
-        if (opaque) opaqueLits++;
-        else lits++;
-        return { lit, len: lit.length };
-    };
-
     // A sequence: pre/suf = literal run at its start/end, full = one literal run throughout, best = best needle set,
-    // terms = what every match must satisfy, len = least match length.
-    const sequence = () => {
+    // terms = what every match must satisfy, len = least match length; opaque: inside a lookaround or a modifier group.
+    const sequence = (items, opaque) => {
         let cur = '';
         let pre = null;
         let best = null;
@@ -420,14 +480,13 @@ export function extractNeedle(source, flags) {
             }
             cur = '';
         };
-        while (i < n && source[i] !== '|' && source[i] !== ')') {
-            const a = atom();
-            const q = quant();
+        for (const { atom, q } of items) {
             const reps = q ? q.min : 1;
-            if (a.group) {
-                const g = a.group;
-                if (!a.zero) len += g.len * reps;
-                if (a.opaque || reps === 0) {
+            if (atom.kind === 'group') {
+                const hidden = atom.look || atom.mods; // these contribute no literal
+                const g = alternation(atom.alts, opaque || hidden);
+                if (!atom.look) len += g.len * reps;
+                if (hidden || reps === 0) {
                     end();
                 } else {
                     cur += g.pre;
@@ -439,15 +498,21 @@ export function extractNeedle(source, flags) {
                     }
                     why ??= g.why;
                 }
+            } else if (atom.kind !== 'char') {
+                end();
             } else {
-                len += a.len * reps;
-                if (a.lit === null || reps === 0) {
+                len += atom.len * reps;
+                if (atom.lit !== null) {
+                    if (opaque) opaqueLits++;
+                    else lits++;
+                }
+                if (atom.lit === null || reps === 0) {
                     end();
                 } else {
-                    cur += a.lit;
+                    cur += atom.lit;
                     if (q) { // "ab+c": "ab" and "bc"
                         end();
-                        cur = a.lit;
+                        cur = atom.lit;
                     }
                 }
             }
@@ -457,13 +522,8 @@ export function extractNeedle(source, flags) {
         end();
         return { pre, suf, full, best, len, terms, why: best ? null : why };
     };
-
-    const alternation = () => {
-        const seqs = [sequence()];
-        while (source[i] === '|') {
-            i++;
-            seqs.push(sequence());
-        }
+    const alternation = (alts, opaque) => {
+        const seqs = alts.map(items => sequence(items, opaque));
         if (seqs.length === 1) return seqs[0];
         const union = seqs.every(s => s.best) ? [...new Set(seqs.flatMap(s => s.best))] : null;
         const best = union?.length <= 16 ? union : null;
@@ -471,38 +531,23 @@ export function extractNeedle(source, flags) {
         return { pre: '', suf: '', full: false, best, len: Math.min(...seqs.map(s => s.len)), terms: best ? [best] : [], why };
     };
 
-    let top = null;
-    let reason = null;
-    try {
-        // V8 13.x has been seen to match literals outside a (?i:) group case-insensitively after many regexes ran in
-        // the page, against the spec: such patterns are left to the engine.
-        if (flags.includes('v')) reason = 'v-flag';
-        else if (/\(\?[a-z-]*i[a-z-]*:/.test(source)) reason = 'case-modifier';
-        if (reason) throw BAIL;
-        top = alternation();
-        if (i < n) throw BAIL;
-    } catch (e) {
-        if (e !== BAIL) throw e;
-    }
-    if (!top) return { needles: null, reason: reason ?? 'syntax', terms: [], minLen: 0, test: null };
+    const top = alternation(parsed, false);
     const terms = pruneTerms(top.terms);
     const minLen = top.len;
     const needles = top.best;
-    if (!needles) reason = !source ? 'empty' : top.why ?? (lits ? 'optional' : opaqueLits ? 'lookaround' : 'class-only');
+    const reason = needles ? null : !source ? 'empty' : top.why ?? (lits ? 'optional' : opaqueLits ? 'lookaround' : 'class-only');
     if (!terms.length && !minLen) return { needles, reason, terms, minLen, test: null };
-    let has;
-    if (!terms.length) {
-        has = null;
-    } else if (flags.includes('i')) {
+    let has = null;
+    if (terms.length && flags.includes('i')) {
         // Escaped literals under the pattern's i/u flags fold case exactly like it (toLowerCase() does not: σ/ς/Σ, ſ/s).
-        const res = terms.map(set => new RegExp(set.map(escapeRe).join('|'), u ? 'iu' : 'i'));
+        const res = terms.map(set => new RegExp(set.map(escapeRe).join('|'), flags.includes('u') ? 'iu' : 'i'));
         const ids = res.map(re => litId('\0' + re.source + '/' + re.flags));
         has = res.length === 1 ? (str, keep) => litPresent(str, ids[0], null, res[0], keep) : (str, keep) => res.every((re, k) => litPresent(str, ids[k], null, re, keep));
     } else if (terms.length === 1 && terms[0].length === 1) {
         const [[lit]] = terms;
         const id = litId(lit);
         has = (str, keep) => litPresent(str, id, lit, null, keep);
-    } else {
+    } else if (terms.length) {
         const ids = terms.map(set => set.map(litId));
         has = (str, keep) => terms.every((set, k) => set.some((lit, j) => litPresent(str, ids[k][j], lit, null, keep)));
     }
@@ -525,156 +570,51 @@ const NEEDLE_REASONS = {
 const needleReason = (r) => (r.needle?.reason ? NEEDLE_REASONS[r.needle.reason]() : '');
 
 /**
- * Drops terms another term implies and caps the count, so a check stays a few scans.
+ * Drops terms another term implies and caps the count, so a check stays a few scans (and a pattern with thousands of
+ * literals is read in a moment: the six longest are looked for, no more).
  * @param {string[][]} terms
  */
 function pruneTerms(terms) {
     const singles = [];
     for (const s of [...new Set(terms.filter(t => t.length === 1).map(t => t[0]))].sort((a, b) => b.length - a.length)) {
+        if (singles.length === 6) break;
         if (!singles.some(k => k.includes(s))) singles.push(s);
     }
     const sets = [];
     for (const set of terms.filter(t => t.length > 1)) {
+        if (sets.length === 2) break;
         const key = JSON.stringify(set);
         if (!singles.some(k => set.some(s => k.includes(s))) && !sets.some(o => JSON.stringify(o) === key)) sets.push(set);
     }
-    return [...singles.slice(0, 6).map(s => [s]), ...sets.slice(0, 2)];
+    return [...singles.map(s => [s]), ...sets];
 }
 
 // ---- Catastrophic backtracking ----
 
 // Character-class overlap is approximated on a sample: ASCII plus a few other scripts and an astral character.
-const REDOS_SAMPLE = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), '가', '한', '中', 'é', 'ß', 'Σ', '😀', '　', ' '];
-const charSets = new Map(); // atom source + flags -> the sample characters it matches on its own
-const charSet = (src, flags) => cached(charSets, src + '\u0000' + flags, () => {
-    const s = new Set();
+const REDOS_SAMPLE = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), '가', '한', '中', 'é', 'ß', 'Σ', '😀', '　', ' '];
+const charSets = new Map(); // atom source + flags -> the characters of the sample (and the literal itself) it matches
+const charSet = (atom, flags) => cached(charSets, atom.src + '\u0000' + flags, () => {
+    const s = new Set(atom.lit === null ? [] : [atom.lit]);
     try {
-        const re = new RegExp('^(?:' + src + ')$', flags.replace(/[gyd]/g, ''));
+        const re = new RegExp('^(?:' + atom.src + ')$', flags.replace(/[gyd]/g, ''));
         for (const c of REDOS_SAMPLE) if (re.test(c)) s.add(c);
-    } catch { /* nothing matches */ }
+    } catch { /* nothing of the sample matches */ }
     return s;
 }, 4000);
 const overlaps = (a, b) => {
     for (const c of a) if (b.has(c)) return true;
     return false;
 };
+const unbounded = (q) => q?.max === Infinity;
+/** An atom that takes up no text of its own: ^ $ \b \B and lookarounds. */
+const isZeroWidth = (atom) => atom.kind === 'edge' || atom.kind === 'bound' || (atom.kind === 'group' && atom.look);
 
-/**
- * Parses a pattern into alternatives of sequences of {atom, q}: atom {kind: 'char', src} | {kind: 'group', alts, look,
- * mods, src} (mods: a modifier group, (?s:...)) | {kind: 'anchor', edge} (edge: ^ or $, not \b) | {kind: 'back'}; q =
- * {min, max} or null. Throws BAIL on syntax it does not understand.
- */
-function parseRegex(source, flags) {
-    const u = flags.includes('u') || flags.includes('v');
-    const n = source.length;
-    let i = 0;
-    const quant = () => {
-        const q = quantAt(source, i);
-        if (q) i += q.len;
-        return q;
-    };
-    const atom = () => {
-        const c = source[i];
-        const start = i;
-        if (c === '\\') {
-            const nx = source[i + 1];
-            if (nx === undefined) throw BAIL;
-            i += 2;
-            if (nx === 'b' || nx === 'B') return { kind: 'anchor', edge: false };
-            if (nx >= '1' && nx <= '9') {
-                while (source[i] >= '0' && source[i] <= '9') i++;
-                return { kind: 'back' };
-            }
-            if (nx === 'k' && source[i] === '<') {
-                i = source.indexOf('>', i) + 1;
-                if (i === 0) throw BAIL;
-                return { kind: 'back' };
-            }
-            if ((nx === 'p' || nx === 'P' || nx === 'u' || nx === 'x') && source[i] === '{') {
-                i = source.indexOf('}', i) + 1;
-                if (i === 0) throw BAIL;
-            } else if ((nx === 'u' || nx === 'x') && HEX.test(source.slice(i, i + (nx === 'x' ? 2 : 4)))) {
-                i += nx === 'x' ? 2 : 4;
-            } else if (nx === 'c') {
-                i++;
-            }
-            return { kind: 'char', src: source.slice(start, i) };
-        }
-        if (c === '[') {
-            const j = classEnd(source, i);
-            if (j >= n) throw BAIL;
-            i = j + 1;
-            return { kind: 'char', src: source.slice(start, i) };
-        }
-        if (c === '(') {
-            i++;
-            let look = false;
-            let mods = false;
-            if (source[i] === '?') {
-                i++;
-                if (source[i] === ':') {
-                    i++;
-                } else if (source[i] === '<' && source[i + 1] !== '=' && source[i + 1] !== '!') {
-                    i = source.indexOf('>', i) + 1;
-                    if (i === 0) throw BAIL;
-                } else {
-                    const m = GROUP_PREFIX.exec(source.slice(i, i + 16));
-                    if (!m) throw BAIL;
-                    mods = m[0].endsWith(':');
-                    look = !mods;
-                    i += m[0].length;
-                }
-            }
-            const alts = alternation();
-            if (source[i] !== ')') throw BAIL;
-            i++;
-            return { kind: 'group', alts, look, mods, src: source.slice(start, i) };
-        }
-        if (c === ')' || c === '|' || c === '*' || c === '+' || c === '?') throw BAIL;
-        if (c === '^' || c === '$') {
-            i++;
-            return { kind: 'anchor', edge: true };
-        }
-        if (c === '{' && BRACE_QUANT.test(source.slice(i, i + 24))) throw BAIL;
-        const pair = u && c >= '\uD800' && c <= '\uDBFF';
-        i += pair ? 2 : 1;
-        return { kind: 'char', src: source.slice(start, i) };
-    };
-    const sequence = () => {
-        const items = [];
-        while (i < n && source[i] !== '|' && source[i] !== ')') {
-            const a = atom();
-            items.push({ atom: a, q: a.kind === 'anchor' ? null : quant() });
-        }
-        return items;
-    };
-    const alternation = () => {
-        const alts = [sequence()];
-        while (source[i] === '|') {
-            i++;
-            alts.push(sequence());
-        }
-        return alts;
-    };
-    const alts = alternation();
-    if (i < n) throw BAIL;
-    return alts;
-}
-/** parseRegex(), or null where it bails. */
-function tryParse(source, flags) {
-    try {
-        return parseRegex(source, flags);
-    } catch (e) {
-        if (e !== BAIL) throw e;
-        return null;
-    }
-}
-
-/** Sample characters a sequence can start with: the leading optional items' joined with the first mandatory one's. */
+/** Characters a sequence can start with: the leading optional items' joined with the first mandatory one's. */
 function firstOfSeq(items, flags) {
     const s = new Set();
     for (const { atom, q } of items) {
-        if (atom.kind === 'anchor' || (atom.kind === 'group' && atom.look)) continue;
+        if (isZeroWidth(atom)) continue;
         for (const c of firstOfAtom(atom, flags)) s.add(c);
         const canBeEmpty = atom.kind === 'group' && atom.alts.some(a => a.length === 0);
         if (q?.min !== 0 && !canBeEmpty && atom.kind !== 'back') break;
@@ -682,83 +622,121 @@ function firstOfSeq(items, flags) {
     return s;
 }
 function firstOfAtom(atom, flags) {
-    if (atom.kind === 'char') return charSet(atom.src, flags);
+    if (atom.kind === 'char') return charSet(atom, flags);
     const s = new Set();
     if (atom.kind === 'group') for (const alt of atom.alts) for (const c of firstOfSeq(alt, flags)) s.add(c);
     return s;
 }
-const unbounded = (q) => q?.max === Infinity;
-/** An unbounded quantifier anywhere inside (lookarounds aside). */
-const hasUnboundedInside = (alts) => alts.some(items => items.some(({ atom, q }) => (unbounded(q) && atom.kind !== 'anchor') || (atom.kind === 'group' && !atom.look && hasUnboundedInside(atom.alts))));
+/** Every character an atom can match. */
+function charsOf(atom, flags) {
+    if (atom.kind === 'char') return charSet(atom, flags);
+    const s = new Set();
+    if (atom.kind === 'group' && !atom.look) for (const alt of atom.alts) for (const item of alt) for (const c of charsOf(item.atom, flags)) s.add(c);
+    return s;
+}
+/**
+ * Whether one of two sequences can begin with the other's text: their characters are compared place by place, up to the
+ * first that is optional or repeated. <br> and <hr> differ in the second one.
+ */
+function canShare(a, b, flags) {
+    const plain = ({ atom, q }) => !q && atom.kind === 'char';
+    for (let k = 0; k < a.length && k < b.length; k++) {
+        if (!plain(a[k]) || !plain(b[k])) return overlaps(firstOfSeq(a.slice(k), flags), firstOfSeq(b.slice(k), flags));
+        if (!overlaps(charSet(a[k].atom, flags), charSet(b[k].atom, flags))) return false;
+    }
+    return a.length > 0 && b.length > 0;
+}
 
 const NO_REDOS = { severity: null, kind: null, snippet: null };
+const REDOS_ALTS = 200; // branches of one alternation compared with each other
+const REDOS_STEPS = 50000; // items looked at in repeated groups, for one pattern
 /**
- * Static ReDoS analysis: (x+)+ and an unbounded group whose branches can start with the same character, (a|ab)+, are
- * exponential; adjacent unbounded atoms that can match the same characters, \s*\s*, polynomial (exponential inside an
- * unbounded group). Overlap is sampled: a verdict on the pattern's shape, not a proof. kind 'dotalt' marks the linear
- * but slow (.|\n)* (a suggestion, no severity).
+ * Static ReDoS analysis: an unbounded group is exponential when a run of characters inside it can end in one round or
+ * go on in the next, (x+)+ and (\s*\n)+ but not (x+,)+, or when its branches can start with the same text, (a|ab)+ but
+ * not (<br>|<hr>)+. Adjacent unbounded atoms that can match the same characters, \s*\s*, are polynomial (exponential
+ * inside an unbounded group). Overlap is sampled: a verdict on the pattern's shape, not a proof. kind 'dotalt' marks the
+ * linear but slow (.|\n)* (a suggestion, no severity).
  * @param {string} source
  * @param {string} flags
+ * @param {object[][] | null} [parsed] tryParse() of them
  * @returns {{severity: 'exp' | 'poly' | null, kind: 'nested' | 'alternation' | 'adjacent' | 'dotalt' | null, snippet: string | null}}
  */
-export function analyzeRedos(source, flags) {
-    const alts = tryParse(source, flags);
-    if (!alts) return NO_REDOS;
+export function analyzeRedos(source, flags, parsed = tryParse(source, flags)) {
+    if (!parsed) return NO_REDOS;
     let found = null;
+    let steps = REDOS_STEPS;
     const report = (severity, kind, snippet) => {
         if (!found || (severity === 'exp' && found.severity !== 'exp')) found = { severity, kind, snippet };
     };
     const quantText = (q) => (q.max === Infinity && q.min <= 1 ? (q.min ? '+' : '*') : `{${q.min},}`);
-    const walk = (seqs, inUnbounded) => {
+    const branches = (atom) => (atom.kind === 'group' ? atom.alts.slice(0, REDOS_ALTS) : [[{ atom, q: null }]]);
+    /**
+     * What a run of own characters finds past its end: 'meets' another unbounded run of them, 'apart' a character that
+     * has to be there and is none of them, else 'shares' (some of what follows can be its own) or 'nothing'.
+     */
+    const follow = (own, items) => {
+        let shares = false;
+        for (const { atom, q } of items) {
+            if (--steps < 0) return 'apart'; // too much to look at: no verdict
+            if (isZeroWidth(atom) || atom.kind === 'back') continue;
+            if (unbounded(q) && overlaps(own, firstOfAtom(atom, flags))) return 'meets';
+            const ways = atom.kind === 'group' ? atom.alts.map(alt => follow(own, alt)) : [overlaps(own, charSet(atom, flags)) ? 'shares' : 'apart'];
+            if (ways.includes('meets')) return 'meets';
+            if (q?.min !== 0 && ways.every(way => way === 'apart')) return 'apart';
+            shares ||= ways.includes('shares');
+        }
+        return shares ? 'shares' : 'nothing';
+    };
+    // loop: the innermost unbounded group around the sequences, null outside one; rest: what follows them in its round
+    const walk = (seqs, rest, loop) => {
         for (const items of seqs) {
-            for (let k = 0; k < items.length; k++) {
-                const { atom, q } = items[k];
-                if (atom.kind === 'anchor' || atom.kind === 'back' || (atom.kind === 'group' && atom.look)) continue;
-                if (atom.kind === 'group') {
-                    const rep = unbounded(q);
-                    if (rep && hasUnboundedInside(atom.alts)) report('exp', 'nested', atom.src + quantText(q));
-                    if (rep && atom.alts.length > 1) {
-                        const sets = atom.alts.map(a => firstOfSeq(a, flags));
-                        if (sets.some((s, a) => sets.slice(a + 1).some(o => overlaps(s, o)))) report('exp', 'alternation', atom.src + quantText(q));
-                        else if (!found && atom.alts.every(a => a.length === 1 && a[0].atom.kind === 'char' && !a[0].q)) found = { severity: null, kind: 'dotalt', snippet: atom.src + quantText(q) };
+            items.forEach(({ atom, q }, k) => {
+                if (isZeroWidth(atom) || atom.kind === 'back') return;
+                const rep = unbounded(q);
+                const after = loop ? [...items.slice(k + 1), ...rest] : [];
+                if (rep && loop) {
+                    const own = charsOf(atom, flags);
+                    const way = follow(own, after);
+                    if (way === 'meets' || (way !== 'apart' && loop.atom.alts.some(alt => ['meets', 'shares'].includes(follow(own, alt))))) {
+                        report('exp', 'nested', loop.atom.src + quantText(loop.q));
                     }
-                    walk(atom.alts, inUnbounded || rep);
+                }
+                if (atom.kind === 'group') {
+                    const alts = branches(atom);
+                    if (rep && alts.some((a, x) => alts.slice(x + 1).some(b => canShare(a, b, flags)))) report('exp', 'alternation', atom.src + quantText(q));
+                    else if (rep && !found && alts.length > 1 && alts.every(a => a.length === 1 && a[0].atom.kind === 'char' && !a[0].q)) found = { severity: null, kind: 'dotalt', snippet: atom.src + quantText(q) };
+                    walk(atom.alts, rep ? [] : after, rep ? { atom, q } : loop);
                 }
                 const next = items[k + 1];
-                if (unbounded(q) && next && unbounded(next.q) && next.atom.kind !== 'anchor' && next.atom.kind !== 'back' && overlaps(firstOfAtom(atom, flags), firstOfAtom(next.atom, flags))) {
-                    report(inUnbounded ? 'exp' : 'poly', 'adjacent', atom.src + quantText(q) + next.atom.src + quantText(next.q));
+                if (rep && next && unbounded(next.q) && !isZeroWidth(next.atom) && next.atom.kind !== 'back'
+                    && branches(atom).some(a => branches(next.atom).some(b => canShare(a, b, flags)))) {
+                    report(loop ? 'exp' : 'poly', 'adjacent', atom.src + quantText(q) + next.atom.src + quantText(next.q));
                 }
-            }
+            });
         }
     };
-    walk(alts, false);
+    walk(parsed, [], null);
     return found ?? NO_REDOS;
 }
 /**
  * Whether no match can contain or depend on a newline, so running the pattern on the text after a line break gives
- * the same replacements as on the whole text (④ incremental). Conservative: no character atom (lookarounds included)
- * may match "\n", ^ and $ need the m flag, g is required, y and v refused, as are modifier groups (their flags are not
- * the pattern's) and unparsed patterns.
+ * the same replacements as on the whole text (④ incremental). Conservative: no character (lookarounds included) may
+ * match "\n", ^ and $ need the m flag, g is required, y refused, as are modifier groups (their flags are not the
+ * pattern's) and unparsed patterns.
  * @param {RegExp} re
+ * @param {object[][] | null} [parsed] tryParse() of it
  * @returns {boolean}
  */
-export function isLineLocal(re) {
+export function isLineLocal(re, parsed = tryParse(re.source, re.flags)) {
     const { flags } = re;
-    if (!flags.includes('g') || /[yv]/.test(flags)) return false;
-    const alts = tryParse(re.source, flags);
+    if (!parsed || !flags.includes('g') || flags.includes('y')) return false;
     const ok = (seqs) => seqs.every(items => items.every(({ atom }) => {
-        if (atom.kind === 'back') return true; // it repeats a group, which cannot hold a newline either
-        if (atom.kind === 'anchor') return !atom.edge || flags.includes('m'); // without m, ^ and $ are the text's ends
-        if (atom.kind === 'char') return !charSet(atom.src, flags).has('\n');
-        return !atom.mods && ok(atom.alts);
+        if (atom.kind === 'edge') return flags.includes('m'); // without m, ^ and $ are the text's ends
+        if (atom.kind === 'char') return !charSet(atom, flags).has('\n');
+        return atom.kind !== 'group' || (!atom.mods && ok(atom.alts)); // a backreference repeats a group, which holds no newline either
     }));
-    return !!alts && ok(alts);
+    return ok(parsed);
 }
-const lineLocalCache = new Map();
-const isLineLocalCached = (re) => cached(lineLocalCache, keyOf(re), () => isLineLocal(re));
-
-const redosCache = new Map(); // "source\0flags" -> analyzeRedos()
-const redosOf = (re) => cached(redosCache, keyOf(re), () => analyzeRedos(re.source, re.flags));
 
 /** The analyzer's verdict in words, and what to do about it. */
 const REDOS_REASONS = {
@@ -814,9 +792,7 @@ const incOff = new Set(); // pattern keys whose incremental run disagreed once: 
  * @returns {{template: string | null, named: boolean, refs: {ref: string, ok: boolean}[]}}
  */
 export function buildTemplate(replaceString, re) {
-    const probe = new RegExp(re.source + '|', re.flags).exec('');
-    const groupCount = probe.length - 1;
-    const named = !!probe.groups;
+    const { count: groupCount, named } = countGroups(re.source);
     const refs = [];
     let ok = true;
     const template = replaceString.replace(MATCH_MACRO, '$0').replace(/\$(\d+)|\$<([^>]+)>|\$/g, (m, num, name) => {
@@ -874,16 +850,6 @@ function expandTemplate(template, args) {
     return out;
 }
 
-/** Whether text, as a whole, is a match of re (true when unsure). */
-function matchesWhole(re, text) {
-    try {
-        if (text.includes('\n') && re.flags.includes('m')) return true;
-        return new RegExp('^(?:' + re.source + ')$', re.flags.replace(/[gy]/g, '')).test(text);
-    } catch {
-        return true;
-    }
-}
-
 /** The second tier: groups filled and trim strings removed as runRegexScript() does it, without substituteParams(). */
 function buildTrimReplacer(replaceString, trims, named) {
     const normalized = replaceString.replace(MATCH_MACRO, '$0');
@@ -899,28 +865,23 @@ function buildTrimReplacer(replaceString, trims, named) {
     };
 }
 
-/**
- * A ⑥ fast path: the template, or a lean callback when there are trim strings. identity: a match can be its own
- * replacement (otherwise an unchanged output means no match).
- */
-const fastOf = (key, template, replaceString, trims, named, refs, re) => ({
+/** A ⑥ fast path: the template, or a lean callback when there are trim strings. */
+const fastOf = (key, template, replaceString, trims, named) => ({
     key,
     template: trims.length ? null : template,
     replacer: trims.length ? buildTrimReplacer(replaceString, trims, named) : null,
     verify: VERIFY_RUNS,
-    identity: refs.length > 0 || template.includes('$&') || matchesWhole(re, template.replace(/\$\$/g, '$')),
 });
 
-/** @type {{map: Map<string, object>, dynamic: object[], invalid: object[], counts: object, depthRules: number[][], version: string, displayVersion: string, snapshot: object[][], names: string[] | null, checkedAt: number} | null} */
-let infoCache = null; // null = rebuild on next use
-const markDirty = () => { infoCache = null; };
+/** @type {{map: Map<string, object>, dynamic: object[], invalid: object[], counts: object, depthRules: number[][], version: string, displayVersion: string, snapshot: object[], names: string[] | null, live: Set<string>} | null} */
+let infoCache = null;
+let infoCurrent = false; // compared with SillyTavern's script lists in this synchronous burst of calls, see ensureInfo()
 let infoBuilds = 0; // in the JSON report
-const SNAPSHOT_EVERY_MS = 16; // the script lists are compared with their snapshot at most once per frame
 
 // Parsed patterns, needles and templates outlive a rebuild (re-parsing hundreds of scripts each time was a parse storm).
 const CACHE_MAX = 2000;
 const compiledCache = new Map(); // pattern string, as RegexProvider receives it -> RegExp | null
-const needleCache = new Map(); // "source\0flags" -> extractNeedle()
+const analysisCache = new Map(); // "source\0flags" -> analysisOf()
 const templateCache = new Map(); // fast key -> buildTemplate()
 /** Adds a new key to a map holding at most max entries, dropping the oldest first. */
 function setCapped(map, key, value, max) {
@@ -945,25 +906,37 @@ const compile = (pattern) => cached(compiledCache, pattern, () => {
     } catch (e) { error = String(e?.message ?? e); }
     return { re: null, error };
 });
-const needleOf = (re) => cached(needleCache, keyOf(re), () => extractNeedle(re.source, re.flags));
+/** What a pattern's source says: ②'s literals, the backtracking verdict and whether ④ can run it line by line. */
+const analysisOf = (re) => cached(analysisCache, keyOf(re), () => {
+    const { source, flags } = re;
+    const parsed = tryParse(source, flags);
+    return { needle: extractNeedle(source, flags, parsed), redos: analyzeRedos(source, flags, parsed), lineLocal: isLineLocal(re, parsed) };
+});
 
-/** The scripts by origin, in the engine's priority order (global, preset, scoped); older engines only have the flat list. */
+/**
+ * SillyTavern's script lists as {origin, list, runs}, in the engine's priority order (global, preset, scoped). A
+ * preset's or a card's scripts the user did not allow come last, with runs false: only /regex runs those.
+ */
 function readGroups() {
+    if (!patched) return [];
     const groups = [];
+    const idle = [];
     try {
-        if (typeof getScriptsByType === 'function' && SCRIPT_TYPES) {
-            for (const [name, type] of Object.entries(SCRIPT_TYPES)) groups.push([name.toLowerCase(), getScriptsByType(type, { allowedOnly: true }) ?? []]);
-        } else {
-            groups.push(['global', getRegexScripts({ allowedOnly: true }) ?? []]);
+        for (const [name, type] of Object.entries(SCRIPT_TYPES)) {
+            const origin = name.toLowerCase();
+            const list = getScriptsByType(type, { allowedOnly: true });
+            const all = getScriptsByType(type, { allowedOnly: false });
+            groups.push({ origin, list, runs: true });
+            if (all.length > list.length) idle.push({ origin, list: all, runs: false });
         }
     } catch (e) { console.warn('[RegexPerf] reading regex scripts failed', e); }
-    return groups;
+    return [...groups, ...idle];
 }
 const listOf = (value) => (Array.isArray(value) ? value : []);
 /**
  * What the script info is made of, per script. SillyTavern's regex editor prints the chat again before any event says
- * that a script changed, so every field counts. (Fields are spelled out: a loop over their names took 5 times as long,
- * once per frame; an unchanged string compares by reference.)
+ * that a script changed, so every field counts. (Fields are spelled out: a loop over their names took 5 times as long;
+ * an unchanged string compares by reference.)
  */
 const copyOf = (s) => ({
     id: s?.id, scriptName: s?.scriptName, disabled: s?.disabled, findRegex: s?.findRegex, replaceString: s?.replaceString,
@@ -975,9 +948,9 @@ const sameScript = (a, s) => a.id === s?.id && a.scriptName === s?.scriptName &&
     && a.replaceString === s?.replaceString && a.substituteRegex === s?.substituteRegex && a.markdownOnly === s?.markdownOnly && a.promptOnly === s?.promptOnly
     && Object.is(a.minDepth, s?.minDepth) && Object.is(a.maxDepth, s?.maxDepth) // NaN from the editor's empty field
     && sameList(a.trimStrings, listOf(s?.trimStrings)) && sameList(a.placement, listOf(s?.placement));
-const snapshotOf = (groups) => groups.map(([, list]) => list.map(copyOf));
+const snapshotOf = (groups) => groups.map(({ list, runs }) => ({ runs, copies: list.map(copyOf) }));
 const sameSnapshot = (groups, snapshot) => groups.length === snapshot.length
-    && groups.every(([, list], g) => list.length === snapshot[g].length && list.every((s, i) => sameScript(snapshot[g][i], s)));
+    && groups.every(({ list, runs }, g) => runs === snapshot[g].runs && list.length === snapshot[g].copies.length && list.every((s, i) => sameScript(snapshot[g].copies[i], s)));
 // No macros in the replacement or trim strings, and no group reference that could complete one (<$1>, {$1}): the
 // output depends only on the input, so it can be memoized.
 const pureOf = (rep, trims) => !MACRO.test(rep) && !/[{<]\$(?:\d|<)|\$(?:\d+|<[^>]+>)[}>]/.test(rep) && !trims.some(trim => MACRO.test(String(trim)));
@@ -986,18 +959,39 @@ const pureOf = (rep, trims) => !MACRO.test(rep) && !/[{<]\$(?:\d|<)|\$(?:\d+|<[^
 const GROUP_REF = /\$(?:\d+|<[^>]+>)/;
 const assemblesOf = (rep, trims) => /\$(?:\d+|<[^>]+>)[{$]/.test(rep) || (trims.length > 0 && GROUP_REF.test(rep));
 
-function ensureInfo() { // runs on every RegexProvider.get(): Date.now() is the cheaper clock
-    const names = infoCache?.names;
-    if (names && (names[0] !== st.name1 || names[1] !== st.name2)) markDirty(); // a pattern with a name in it compiles to another one
-    if (!infoCache) return (infoCache = buildInfo(readGroups()));
-    const now = Date.now();
-    if (now - infoCache.checkedAt >= SNAPSHOT_EVERY_MS) {
-        infoCache.checkedAt = now;
-        const groups = readGroups();
-        if (!sameSnapshot(groups, infoCache.snapshot)) infoCache = buildInfo(groups);
-    }
+/**
+ * The script info, read again when a script changed, whatever event SillyTavern sends and when: the lists are compared
+ * with their snapshot once per synchronous burst (a chat's print, a prompt, a streaming tick), in which nothing changes.
+ * Runs on every RegexProvider.get().
+ */
+function ensureInfo() {
+    const names = infoCache?.names; // a pattern with a name in it compiles to another one after a rename
+    const renamed = !!names && (names[0] !== st.name1 || names[1] !== st.name2);
+    if (infoCurrent && !renamed) return infoCache;
+    const groups = readGroups();
+    if (checkMacros() || renamed || !infoCache || !sameSnapshot(groups, infoCache.snapshot)) infoCache = buildInfo(groups);
+    infoCurrent = true;
+    queueMicrotask(() => { infoCurrent = false; });
     return infoCache;
 }
+
+/**
+ * A script's find pattern as runRegexScript() compiles it now: {re, error, mode, dynamic, volatile}; dynamic: macros go
+ * into it, volatile: some of them can change within a render (the static ones are in the ⑨/⑤ key).
+ */
+function compileFind(s, substituteParamsExtended) {
+    let pattern = s.findRegex;
+    const mode = Number(s.substituteRegex); // 1 RAW, 2 ESCAPED
+    const substituted = mode === 1 || mode === 2;
+    const dynamic = substituted && MACRO.test(pattern);
+    const isVolatile = dynamic && MACRO.test(pattern.replace(staticMacro, ''));
+    if (substituted) {
+        try { pattern = substituteParamsExtended(pattern, {}, mode === 2 ? sanitizeRegexMacro : undefined); } catch { /* keep the raw pattern */ }
+    }
+    return { ...compile(pattern), mode, dynamic, volatile: isVolatile };
+}
+/** What a script replaces with, as a short key. */
+const replaceSigOf = (s) => fnv1a(String(s.replaceString ?? '') + '\u0001' + listOf(s.trimStrings).join('\u0002'));
 
 function buildInfo(groups) {
     infoBuilds++;
@@ -1006,11 +1000,12 @@ function buildInfo(groups) {
     const dynamic = []; // {raw, substitute, shape, info} of RAW/ESCAPED scripts whose pattern has macros, see resolveDynamic()
     const counts = { total: 0, active: 0, noNeedle: 0, redos: 0, redosExp: 0, invalid: 0, types: {} };
     const invalid = []; // {id, name, type, error} of scripts whose pattern does not compile
-    const versionParts = [];
-    const displayParts = []; // the parts that can change a display result: the ⑤ key's version
+    const versionParts = [String(macroEngine)];
+    const displayParts = [String(macroEngine)]; // the parts that can change a display result: the ⑤ key's version
     const depthRules = []; // [min, max] of display scripts with depth limits, for the ⑤ key
 
-    for (const [origin, list] of groups) {
+    for (const { origin, list, runs } of groups) {
+        if (!runs) continue;
         const tally = { total: list.length, active: 0 };
         counts.types[origin] = tally;
         counts.total += list.length;
@@ -1019,17 +1014,8 @@ function buildInfo(groups) {
             tally.active++;
             counts.active++;
 
-            let rs = s.findRegex;
             const name = s.scriptName || t`(no name)`;
-            const substitute = Number(s.substituteRegex);
-            const substituted = substitute === 1 || substitute === 2; // RAW / ESCAPED, as runRegexScript() compiles them
-            const isDynamic = substituted && MACRO.test(rs);
-            // static macros compile the same way for a whole render (their values are in the ⑨/⑤ key); others do not
-            const dynamicVolatile = isDynamic && MACRO.test(rs.replace(STATIC_MACRO, ''));
-            if (substituted) {
-                try { rs = substituteParamsExtended(rs, {}, substitute === 2 ? sanitizeRegexMacro : undefined); } catch { /* keep the raw pattern */ }
-            }
-            const { re, error } = compile(rs);
+            const { re, error, mode, dynamic: isDynamic, volatile: dynamicVolatile } = compileFind(s, substituteParamsExtended);
             if (!re) { // SillyTavern silently does nothing for such a script: listed in the panel
                 invalid.push({ id: s.id, name, type: origin, error });
                 counts.invalid++;
@@ -1041,9 +1027,8 @@ function buildInfo(groups) {
             const replaceString = String(s.replaceString ?? '');
             const trims = listOf(s.trimStrings);
             const trimSig = trims.join('\u0002');
-            const needle = needleOf(re);
+            const { needle, redos, lineLocal } = analysisOf(re);
             if (!needle.needles) counts.noNeedle++;
-            const redos = redosOf(re);
             if (redos.severity) {
                 counts.redos++;
                 if (redos.severity === 'exp') counts.redosExp++;
@@ -1052,8 +1037,8 @@ function buildInfo(groups) {
             const replacement = replaceString.replace(MATCH_MACRO, '$0');
             const pure = pureOf(replacement, trims);
             // semiPure: pure once the static macros are taken out (the output depends on the input and their values)
-            const strippedTrims = trims.map(trim => String(trim).replace(STATIC_MACRO, ''));
-            const semiPure = !pure && pureOf(replacement.replace(STATIC_MACRO, ''), strippedTrims);
+            const strippedTrims = trims.map(trim => String(trim).replace(staticMacro, ''));
+            const semiPure = !pure && pureOf(replacement.replace(staticMacro, ''), strippedTrims);
             const info = {
                 name,
                 markdownOnly: !!s.markdownOnly,
@@ -1064,7 +1049,7 @@ function buildInfo(groups) {
                 volatile: dynamicVolatile || !(pure || semiPure),
                 dynamicVolatile,
                 semiPureTrims: semiPure && strippedTrims.some((trim, k) => trim !== String(trims[k])), // a trim string holds a static macro
-                replaceSig: fnv1a(replaceString + '\u0001' + trimSig),
+                replaceSig: replaceSigOf(s),
                 needle,
                 redos,
                 ids: s.id ? [s.id] : [], // for the row actions in the table; scripts without one cannot be told apart by it
@@ -1088,39 +1073,52 @@ function buildInfo(groups) {
                 for (const d of dynamic) if (d.info === prev) d.info = info;
             }
             map.set(key, info);
-            if (isDynamic) dynamic.push({ raw: s.findRegex, substitute, shape: shapeOf(s.findRegex), info, exact: !dynamicVolatile });
+            if (isDynamic) dynamic.push({ raw: s.findRegex, substitute: mode, shape: shapeOf(s.findRegex), info, exact: !dynamicVolatile });
             const fastKey = key + '\u0001' + info.replaceSig;
             const tpl = cached(templateCache, fastKey, () => buildTemplate(replaceString, re));
             // ⑥ needs text the macro engine leaves as it is: an escaped brace in the replacement or a trim string is not
             const fastable = tpl.template !== null && ![replaceString, ...trims].some(text => ESCAPED_BRACE.test(String(text)));
-            info.refs = tpl.refs; // for the lint
-            info.strayRef = !!prev?.strayRef || !tpl.refs.every(r => r.ok);
-            info.find = s.findRegex;
+            info.refs = [...prev?.refs ?? [], ...tpl.refs]; // for the lint
+            info.strayRef = !info.refs.every(r => r.ok);
+            info.find = !prev || prev.find === s.findRegex ? s.findRegex : null; // null: written differently by the scripts sharing it
             info.source = re.source;
             info.flags = re.flags;
-            info.fast = info.pure && fastable && !fastPathOff.has(fastKey) ? fastOf(fastKey, tpl.template, replaceString, trims, tpl.named, tpl.refs, re) : null;
+            info.fast = info.pure && fastable ? fastOf(fastKey, tpl.template, replaceString, trims, tpl.named) : null;
             // ⑥ with static macros: the template is finished per value set, in a display pass (staticFastFor)
             info.fastStatic = info.semiPure && fastable ? {
-                key: fastKey, template: tpl.template, replaceString, trims, named: tpl.named, refs: tpl.refs,
+                key: fastKey, template: tpl.template, replaceString, trims, named: tpl.named,
                 level: info.semiPureTrims ? 2 : 1, byKey: new Map(),
             } : null;
             // ④ incremental: no match of this pattern crosses a line and a line's result holds for the whole stream (one
             // replacement for every script sharing the pattern, no macro but the static ones): new lines are formatted alone
-            info.lineLocal = (info.pure || info.semiPure) && tpl.refs.every(r => r.ok) && needle.minLen > 0 && isLineLocalCached(re);
+            info.lineLocal = (info.pure || info.semiPure) && !info.strayRef && needle.minLen > 0 && lineLocal;
 
             // The depth limits getRegexedString() applies, for display scripts (what ⑤ stores).
             const min = !isNaN(s.minDepth) && s.minDepth !== null && s.minDepth >= -1 ? Number(s.minDepth) : -Infinity;
             const max = !isNaN(s.maxDepth) && s.maxDepth !== null && s.maxDepth >= 0 ? Number(s.maxDepth) : Infinity;
             if (s.markdownOnly && (min > -Infinity || max < Infinity)) depthRules.push([min, max]);
             // a dynamic pattern is versioned by its raw form and how its macros go in: its compiled form can change on every rebuild
-            const part = [isDynamic ? substitute + s.findRegex : re.source, re.flags, replaceString, trimSig, String(!!s.markdownOnly), String(!!s.promptOnly), String(min), String(max), String(s.placement)].join('\u0003');
+            const part = [isDynamic ? mode + s.findRegex : re.source, re.flags, replaceString, trimSig, String(!!s.markdownOnly), String(!!s.promptOnly), String(min), String(max), String(s.placement)].join('\u0003');
             // (with names only it changes with them, and can become another script's pattern: the wrappers are linked again)
             versionParts.push(isDynamic && !dynamicVolatile ? part + '\u0003' + re.source : part);
             if (s.markdownOnly) displayParts.push(part); // with "Alter Outgoing Prompt" ticked as well or not
         }
     }
+    // a script that only /regex runs shares the wrapper of its pattern: with another replacement, nothing is kept for either
+    for (const s of groups.flatMap(({ list, runs }) => (runs ? [] : list))) {
+        if (!s?.findRegex || s.disabled) continue;
+        const { re } = compileFind(s, substituteParamsExtended);
+        const info = re && map.get(keyOf(re));
+        if (!info || info.replaceSig === replaceSigOf(s)) continue;
+        Object.assign(info, { pure: false, semiPure: false, fast: null, fastStatic: null, lineLocal: false });
+        versionParts.push(keyOf(re));
+    }
     const version = fnv1a(versionParts.join('\u0003'));
-    if (version !== infoCache?.version) clearLitCache(); // other scripts, other literals
+    if (version !== infoCache?.version) { // other scripts or another order: other literals, other conflicts
+        clearLitCache();
+        conflicts.clear();
+        conflictsRev++;
+    }
     // a rename changes no version, so no wrapper is linked again: the stats take the scripts' names here
     for (const info of map.values()) {
         const stat = stats.get(info.statKey);
@@ -1129,7 +1127,7 @@ function buildInfo(groups) {
         stat.ids = info.ids;
         for (const id of info.ids) statById.set(id, stat);
     }
-    return { map, dynamic, invalid, counts, depthRules, version, displayVersion: fnv1a(displayParts.join('\u0003')), snapshot: snapshotOf(groups), names: dynamic.some(d => d.exact) ? [st.name1, st.name2] : null, checkedAt: Date.now() };
+    return { map, dynamic, invalid, counts, depthRules, version, displayVersion: fnv1a(displayParts.join('\u0003')), snapshot: snapshotOf(groups), names: dynamic.some(d => d.exact) ? [st.name1, st.name2] : null, live: new Set([...map.values()].map(info => info.statKey)) };
 }
 
 // ---- Instrumented RegExp ----
@@ -1153,7 +1151,7 @@ let tripSeq = 0; // ⑧ ids for the Undo controls
 function trip(stat) {
     stat.tripped = true;
     statsDirty = true;
-    const control = (cls, text) => ` <span class="${cls}" data-trip="${stat.tripId}">${esc(text)}</span>`;
+    const control = (cls, text) => ` <span class="${cls} interactable" role="button" tabindex="0" data-trip="${stat.tripId}">${esc(text)}</span>`;
     toastr.warning(esc(t`"${stat.name}" was turned off for this session: ${stat.slowRuns} runs took over ${cfg.breakerMs} ms.`)
         + control('rpk-undo', t`Undo`) + (stat.ids.length ? control('rpk-open', t`Open script`) : ''), 'Regex Perf Kit', { timeOut: 0, extendedTimeOut: 0, escapeHtml: false, closeButton: true });
 }
@@ -1168,8 +1166,12 @@ function onTripControl(e) {
     if (!el) return;
     const stat = [...stats.values()].find(s => String(s.tripId) === el.dataset.trip);
     if (!stat) return;
-    if (el.classList.contains('rpk-undo')) untrip(stat);
-    else scriptAction(stat, false);
+    if (el.classList.contains('rpk-undo')) {
+        untrip(stat);
+        printChat();
+    } else {
+        scriptAction(stat, false);
+    }
     renderPanel();
 }
 const stats = new Map(); // pattern key -> counters, see getStat()
@@ -1177,6 +1179,7 @@ let statsSince = Date.now();
 let statsResets = 0; // how often the stats were reset, for a measurement under way
 const persistStats = { hits: 0, stores: 0 };
 let bypass = null; // the hooks are showing a stored result: 'html' (⑨) or 'persist' (⑤)
+let bypassOld = false; // that result was stored before the stats began
 let skipStat = null; // the pattern a per-row measurement renders the chat without
 // The previous call: when a call's input is the previous call's output, the two scripts are neighbours in one pass
 // (to spot an earlier script removing what a later one looks for).
@@ -1185,8 +1188,9 @@ let prevIn = null;
 let prevOut = null;
 const conflicts = new Map(); // "earlierSrc\0laterSrc" -> {earlier, later, count, confirmed, sample}
 let conflictsRev = 0; // bumped when an entry is added or the map is refilled (see conflictsOf())
+let passRest = false; // ④ this pass rests the display scripts (every script of a display pass is one)
 let streamApply = false; // a ④ compromise pass that does run the display scripts
-let streamSkippedMsg = null; // ④ the message whose display scripts were last skipped while streaming, until its final render
+let streamSkippedMsg = null; // ④ the message last shown raw, in part or as a whole, while streaming, until its final render
 let displayPass = false; // a message is being formatted for display
 let passVolatile = false; // a volatile script matched in this pass
 
@@ -1205,15 +1209,15 @@ function staticKeyFor(level, context) {
     return level === 2 ? passStaticTrim : passStatic;
 }
 function setPassStatic(chName, context = ctx()) {
-    const { name1, name2, groupId, groups, characters, powerUserSettings, substituteParams } = context;
+    const { name1, name2, groupId, groups, characters, substituteParams } = context;
     const group = groupId ? groups?.find?.(g => g.id === groupId) : null;
     // {{group}} resolves to the members' names, so a renamed member changes the values
     const memberNames = group?.members?.map(avatar => characters?.find?.(c => c?.avatar === avatar)?.name ?? avatar).join();
-    const fp = [name1, name2, chName, groupId, group?.members?.join(), memberNames, group?.disabled_members?.join(), powerUserSettings?.persona_description].join('\u0000');
+    const fp = [name1, name2, chName, groupId, group?.members?.join(), memberNames, group?.disabled_members?.join(), powerUserSettings?.persona_description, powerUserSettings?.collapse_newlines, macroEngine].join('\u0000');
     if (fp !== staticFp) {
         let vals = staticByFp.get(fp);
         if (!vals) {
-            const base = substituteParams('{{user}}\u0000{{char}}\u0000{{persona}}\u0000{{group}}');
+            const base = substituteParams('{{user}}\u0000{{char}}\u0000{{group}}' + (staticMacro === STATIC_MACROS ? '\u0000{{persona}}' : ''));
             vals = [fnv1a(base), fnv1a(base + '\u0000' + substituteParams('{{char}}', { name2Override: chName }))];
             setCapped(staticByFp, fp, vals, 32);
         }
@@ -1238,14 +1242,14 @@ function staticFastFor(meta) {
         const { substituteParams } = ctx();
         const value = (m) => String(substituteParams(m) ?? '');
         const trimValue = (m) => String(substituteParams(m, { name2Override: staticChName }) ?? '');
-        if (fs.trims.length && fs.replaceString.match(STATIC_MACRO)?.some(m => value(m).includes('$'))) {
+        if (fs.trims.length && fs.replaceString.match(staticMacro)?.some(m => value(m).includes('$'))) {
             f = null; // with trim strings the groups are filled in after the values: a $ there would be read as a reference
         } else {
             // a $ in a value is text, not a group reference
-            const template = fs.template.replace(STATIC_MACRO, m => value(m).replace(/\$/g, '$$$$'));
-            const replacement = fs.replaceString.replace(STATIC_MACRO, value);
-            const trims = fs.trims.map(trim => String(trim).replace(STATIC_MACRO, trimValue));
-            f = fastOf(fs.key + '\u0001' + key, template, replacement, trims, fs.named, fs.refs, meta.re);
+            const template = fs.template.replace(staticMacro, m => value(m).replace(/\$/g, '$$$$'));
+            const replacement = fs.replaceString.replace(staticMacro, value);
+            const trims = fs.trims.map(trim => String(trim).replace(staticMacro, trimValue));
+            f = fastOf(fs.key + '\u0001' + key, template, replacement, trims, fs.named);
             f.staticKey = key;
         }
         setCapped(fs.byKey, key, f, 8);
@@ -1268,19 +1272,22 @@ const clearMemo = () => {
 /** Evicts least recently used entries until the memo fits both its entry and its memory limit. */
 function trimMemo() {
     const maxBytes = cfg.memoMaxMB * MB;
-    while (memoLru.size && (memoLru.size > cfg.memoMaxEntries || memoBytes > maxBytes)) {
-        const old = memoLru.values().next().value;
-        memoLru.delete(old);
-        old.bucket.delete(old.key);
-        if (!old.bucket.size) memo.delete(old.prefix); // a volatile find pattern compiles to a new bucket on every run: empty ones do not pile up
-        memoBytes -= old.size;
-    }
+    while (memoLru.size && (memoLru.size > cfg.memoMaxEntries || memoBytes > maxBytes)) dropMemo(memoLru.values().next().value);
+}
+/** Takes an entry out of the memo, unless it is gone already. */
+function dropMemo(entry) {
+    if (!memoLru.delete(entry)) return;
+    entry.bucket.delete(entry.key);
+    if (!entry.bucket.size) memo.delete(entry.prefix); // a volatile find pattern compiles to a new bucket on every run: empty ones do not pile up
+    memoBytes -= entry.size;
 }
 
 function getStat(key, re) {
     let stat = stats.get(key);
     if (!stat) {
         stat = {
+            key,
+            native: null, // the pattern as it last ran, set with the wrapper's meta
             name: t`(unknown)`,
             src: '/' + re.source + '/' + re.flags,
             calls: 0, totalMs: 0, maxMs: 0, replMs: 0, matched: 0, changed: 0,
@@ -1289,8 +1296,9 @@ function getStat(key, re) {
             htmlBypass: 0, // the part of them ⑨ served from memory
             incremental: 0, // ④ runs on the new lines only
             seen: 0, // every executed run, sampled or not
-            seenMatched: 0, // executed runs known to have matched (changed the text, or seen matching), sampled or not
-            spike: null, // {ms, len, head, messageId}: the newest run over SPIKE_MS
+            seenMatched: 0, // runs known to have matched (changed the text, or seen matching), sampled or not, and ③'s reuses of them
+            unseen: 0, // runs skipped for a result stored before the stats began: whether the script matched there is not known
+            spike: null, // {ms, len, head, messageId, chat}: the newest run over SPIKE_MS (chat: ⑤'s key of the open one)
             spikes: [], // the SPIKE_KEEP newest such runs, newest first
             moreMatches: 0, // runs without g that would have matched again (lint "missing g")
             needle: null, redos: NO_REDOS, // set with the wrapper's meta
@@ -1306,6 +1314,12 @@ function getStat(key, re) {
     }
     return stat;
 }
+
+// A regex that matches leaves its text in RegExp.$_, so a mark put there before a run tells afterwards whether the pattern
+// matched, without running it a second time.
+const NO_MATCH = '\u0000rpk';
+const LAST_MATCH_MARK = /^/;
+const MORE_MATCHES = 3; // runs that make the lint's "missing g" certain
 
 // How far the current replace got, for its fail-safe (saved and restored around each call: a replacer can run scripts
 // of its own): 0 this extension's code before the replace, 1 SillyTavern's replacer can be running, 2 the output exists.
@@ -1359,6 +1373,7 @@ class PerfRegExp extends RegExp {
         if (bypass && displayPass) { // a stored ⑤/⑨ result is being shown
             stat.bypass++;
             if (bypass === 'html') stat.htmlBypass++;
+            if (bypassOld) stat.unseen++;
             statsDirty = true;
             return str;
         }
@@ -1372,24 +1387,20 @@ class PerfRegExp extends RegExp {
             passVolatile = true;
             return unchanged(stat, str);
         }
-        if (cfg.streamingSkip && markdownOnly && !streamApply) {
-            // the streamed message only; without the hooks, which tell the message, every display run during a stream
-            const sp = liveStream();
-            if (sp && (!persistAvailable || sp.messageId === passMessageId)) {
-                stat.streamSkipped++;
-                if (passMessageId !== null) streamSkippedMsg = passMessageId; // see rerenderSkipped()
-                return unchanged(stat, str);
-            }
+        // ④ the streamed message only; without the hooks, which tell the message, every display run during a stream
+        if (passRest || (!hooksAvailable && cfg.streamingSkip && markdownOnly && liveStream())) {
+            stat.streamSkipped++;
+            return unchanged(stat, str);
         }
         if (displayPass && meta.dynamic) passVolatile = true; // another render may compile another pattern
         // ④ incremental: a line-local script that formatted a prefix of this stream up to a line break runs on the
         // lines after it only and reuses the rest of its output (not with macro syntax in the text: it may be evaluated).
         const incremental = streamApply && cfg.streamingIncremental && meta.lineLocal && !hasMacro(str);
-        // displayed messages re-render: their literal answers are kept
-        const keep = markdownOnly || displayPass;
+        // displayed messages re-render: their literal answers are kept (a stream's prefixes do not come back, here and in ③)
+        const keep = (markdownOnly || displayPass) && !streamApply;
         if (cfg.prefilter && test && !test(str, keep)) {
             stat.skipped++;
-            if (prevOut === str && prevIn !== str && prevStat !== stat) noteConflict(prevStat, stat, prevIn, test, this._native, keep);
+            if (prevOut === str && prevIn !== str && prevStat !== stat) noteConflict(prevStat, stat, prevIn, keep);
             if (incremental) meta.inc.set(streamKey, { in: str, out: str });
             return unchanged(stat, str);
         }
@@ -1406,7 +1417,7 @@ class PerfRegExp extends RegExp {
         let memoKey = null; // ③ null: the result is not kept
         // A static-macro script is keyed by their values, known inside a display pass only.
         const staticKey = memoStatic === 0 ? '' : cfg.memoStatic && passChName !== null ? staticKeyFor(memoStatic) : null;
-        if (!inc && cfg.memo && memoPrefix && staticKey !== null && str.length <= cfg.memoMaxLen
+        if (!streamApply && cfg.memo && memoPrefix && staticKey !== null && str.length <= cfg.memoMaxLen
             && (!hasMacro(str) || (cfg.memoPostHoc && typeof replacer === 'function'))) {
             memoKey = cfg.memoHashKeys ? hash64(str) + ':' + str.length : str;
             if (staticKey) memoKey = staticKey + '\u0000' + memoKey;
@@ -1415,6 +1426,7 @@ class PerfRegExp extends RegExp {
                 memoLru.delete(hit); // most recently used
                 memoLru.add(hit);
                 stat.hits++;
+                if (hit.matched) stat.seenMatched++;
                 return done(stat, str, hit.same ? str : hit.out);
             }
         }
@@ -1429,7 +1441,7 @@ class PerfRegExp extends RegExp {
         const weight = every || 1;
         const timeRepl = profile && cfg.timeReplacer;
         let replMs = 0;
-        let matched = false; // the replacer ran (even if the text came out the same)
+        let matched = false; // the pattern matched (even if the text came out the same)
         let fn = replacer;
         let out;
         let fastRun = false;
@@ -1437,6 +1449,7 @@ class PerfRegExp extends RegExp {
         // macro than the static ones (their values are in the key).
         const checkMacros = typeof replacer === 'function' && hasMacro(str) && (memoKey !== null || displayPass);
         let macroSeen = 0; // see macrosIn()
+        if (profile) LAST_MATCH_MARK.test(NO_MATCH);
         const t0 = profile || cfg.breaker ? performance.now() : 0;
         // ⑥ Without macro syntax in the input, SillyTavern's per-match callback amounts to a template V8 applies without
         // a JS call per match; should group text assemble macro syntax anyway, the callback runs instead. With ⑥ off,
@@ -1459,7 +1472,7 @@ class PerfRegExp extends RegExp {
             // The replacer is timed apart from the matching. On a fast-path script's first runs each match's template
             // result is compared with the callback's: one difference turns ⑥ off for the script.
             let checked = false;
-            if (typeof replacer === 'function' && (profile || tpl || checkMacros)) {
+            if (typeof replacer === 'function' && (profile || tpl || checkMacros || (displayPass && meta.volatile))) {
                 fn = function () {
                     matched = true;
                     const t1 = timeRepl ? performance.now() : 0;
@@ -1489,11 +1502,9 @@ class PerfRegExp extends RegExp {
             out = native[Symbol.replace](incIn, fn);
             if (checked && fastAlive) fast.verify--;
         }
-        const lastIndex = native.lastIndex; // what a native replace leaves; the checks below move it
         if (inc) {
             out = inc.out + out;
             if (meta.incVerify > 0) {
-                native.lastIndex = 0;
                 const whole = native[Symbol.replace](str, fastRun ? fast.template ?? fast.replacer : replacer);
                 if (whole !== out) {
                     incOff.add(keyOf(native));
@@ -1509,7 +1520,7 @@ class PerfRegExp extends RegExp {
         replaceOut = out;
         if (incremental) meta.inc.set(streamKey, { in: str, out });
         const dt = t0 ? performance.now() - t0 : 0;
-        if (cfg.breaker && dt > cfg.breakerMs && ++stat.slowRuns >= cfg.breakerCount) trip(stat); // ⑧
+        if (cfg.breaker && !measurePass && dt > cfg.breakerMs && ++stat.slowRuns >= cfg.breakerCount) trip(stat); // ⑧
         if (profile) {
             if (t0 - lastCall > BURST_GAP_MS) burstStart = t0;
             lastCall = t0 + dt;
@@ -1520,20 +1531,15 @@ class PerfRegExp extends RegExp {
             if (inc) stat.incremental += weight;
             if (dt > stat.maxMs) stat.maxMs = dt;
             if (dt > SPIKE_MS) {
-                stat.spike = { ms: dt, len: incIn.length, head: incIn.slice(0, SPIKE_HEAD), messageId: passMessageId };
+                stat.spike = { ms: dt, len: incIn.length, head: incIn.slice(0, SPIKE_HEAD), messageId: passMessageId, chat: persistChatKeyNow() };
                 stat.spikes.unshift(stat.spike);
                 if (stat.spikes.length > SPIKE_KEEP) stat.spikes.length = SPIKE_KEEP;
             }
             if (out !== str) stat.changed += weight;
-            if (!matched) {
-                // a template: unchanged means no match unless a match can be its own replacement
-                if (fastRun) matched = out !== str || (fast.identity && native.test(incIn));
-                // a string replacer (not SillyTavern's): test short inputs, assume a match on long ones
-                else if (fn === replacer) matched = out !== str || incIn.length > 2000 || native.test(incIn);
-            }
+            matched ||= out !== str || RegExp.$_ !== NO_MATCH;
             if (matched) stat.matched += weight;
-            // lint "missing g" (short inputs only)
-            if (matched && !native.global && str.length <= CONFLICT_TEST_MAX) {
+            // lint "missing g" (short inputs only, until it is certain)
+            if (matched && !native.global && stat.moreMatches < MORE_MATCHES && str.length <= CONFLICT_TEST_MAX) {
                 const m = native.exec(str);
                 if (m) {
                     const all = this._all ??= new RegExp(native.source, native.flags + 'g');
@@ -1544,13 +1550,8 @@ class PerfRegExp extends RegExp {
         }
         if (matched || out !== str) stat.seenMatched++; // on unsampled runs too: ∅ is a verdict, not an estimate
         // a volatile script that matched, or a match with such a macro: ⑨ and ⑤ store nothing for this pass
-        if (displayPass && macroSeen === 2) passVolatile = true;
-        if (displayPass && meta.volatile && !passVolatile) {
-            native.lastIndex = 0;
-            if (out !== str || native.test(incIn)) passVolatile = true;
-            native.lastIndex = 0;
-        }
-        this.lastIndex = native.lastIndex = lastIndex; // leave this regex as a native replace would
+        if (displayPass && (macroSeen === 2 || (meta.volatile && (matched || out !== str || typeof replacer !== 'function')))) passVolatile = true;
+        this.lastIndex = native.lastIndex; // leave this regex as a native replace would
 
         if (memoKey !== null && !macroSeen) {
             // an unchanged output is a marker, so it is not counted twice
@@ -1559,10 +1560,13 @@ class PerfRegExp extends RegExp {
             if (size <= cfg.memoMaxMB * MB) { // a larger entry would flush the memo
                 let bucket = memo.get(memoPrefix);
                 if (!bucket) memo.set(memoPrefix, bucket = new Map());
-                const entry = { bucket, prefix: memoPrefix, key: memoKey, out: same ? null : out, same, size };
+                const entry = { bucket, prefix: memoPrefix, key: memoKey, out: same ? null : out, same, matched: matched || !same, size };
                 bucket.set(memoKey, entry);
                 memoLru.add(entry);
                 memoBytes += size;
+                // a text that goes on from the last one kept is a reply being written: its shorter state does not come back
+                if (meta.kept && str.length > meta.kept.str.length && str.startsWith(meta.kept.str)) dropMemo(meta.kept.entry);
+                meta.kept = { str, entry };
                 trimMemo();
             }
         }
@@ -1584,19 +1588,24 @@ const CONFLICT_TEST_MAX = 4000; // inputs up to this long are run to confirm a m
 
 /**
  * The later script was skipped on the earlier one's output although its needle was in the earlier one's input: the
- * earlier script removed it (confirmed by a run on short inputs).
+ * earlier script removed it (confirmed by runs on short inputs). Not a conflict where the earlier one matched that text
+ * as a whole: a card formatted first, stray tags cleaned up after it.
  */
-function noteConflict(earlier, later, input, test, native, keep) {
+function noteConflict(earlier, later, input, keep) {
     const seen = [litIn, litSeen]; // the current input stays the ② fast path
-    const had = test(input, keep);
+    const had = later.needle.test(input, keep);
     [litIn, litSeen] = seen;
     if (!had) return;
-    let confirmed = null;
-    if (input.length <= CONFLICT_TEST_MAX) {
-        native.lastIndex = 0;
-        confirmed = native.test(input);
-        native.lastIndex = 0;
-        if (!confirmed) return;
+    const confirmed = input.length <= CONFLICT_TEST_MAX;
+    if (confirmed) {
+        later.native.lastIndex = 0;
+        const m = later.native.exec(input);
+        later.native.lastIndex = 0;
+        if (!m) return;
+        const { source, flags } = earlier.native;
+        for (const e of input.matchAll(new RegExp(source, flags.replace('g', '') + 'g'))) {
+            if (e.index <= m.index && e.index + e[0].length >= m.index + m[0].length) return;
+        }
     }
     const key = earlier.src + '\0' + later.src;
     let c = conflicts.get(key);
@@ -1605,7 +1614,7 @@ function noteConflict(earlier, later, input, test, native, keep) {
         conflictsRev++;
     }
     c.count++;
-    if (confirmed) c.confirmed = true;
+    c.confirmed ||= confirmed;
 }
 
 // ---- Patch RegexProvider.instance ----
@@ -1648,7 +1657,6 @@ function patchProvider() {
     inst.clear = function () {
         origClear?.();
         wrapped.clear();
-        markDirty();
     };
 
     patched = true;
@@ -1680,8 +1688,8 @@ function wrapperFor(regexString, base) {
         if (info?.raw) stat.src = info.raw;
         stat.ids = info?.ids ?? [];
         for (const id of stat.ids) statById.set(id, stat);
-        stat.needle = form ? needleOf(base) : info.needle;
-        stat.redos = form ? redosOf(base) : info.redos;
+        const { needle, redos } = form ? analysisOf(base) : info;
+        Object.assign(stat, { needle, redos, native: w._native });
         const replaceSig = info?.replaceSig ?? null;
         if (stat.tripped && stat.replaceSig !== undefined && stat.replaceSig !== replaceSig) untrip(stat); // ⑧ an edit of this script resets it
         stat.replaceSig = replaceSig;
@@ -1690,9 +1698,9 @@ function wrapperFor(regexString, base) {
             re: base,
             markdownOnly: !!info?.markdownOnly,
             test: stat.needle.test,
-            memoPrefix: info?.pure || info?.semiPure ? key + '\u0001' + info.replaceSig + (info.pure ? '\u0001' : '\u0002') : null,
+            memoPrefix: info?.pure || info?.semiPure ? key + '\u0001' + info.replaceSig + (info.pure ? '\u0001' : '\u0002') + macroEngine : null,
             memoStatic: info?.semiPure ? (info.semiPureTrims ? 2 : 1) : 0, // 2: a trim string holds a static macro
-            fast: form ? null : info.fast,
+            fast: form || fastPathOff.has(info.fast?.key) ? null : info.fast,
             fastStatic: form ? null : info.fastStatic,
             assembles: !!info?.assembles,
             strayRef: !!info?.strayRef,
@@ -1701,6 +1709,7 @@ function wrapperFor(regexString, base) {
             lineLocal: !form && info.lineLocal && !incOff.has(key),
             inc: new Map(), // ④ stream key -> {in, out}: the last prefix this script formatted in that stream
             incVerify: w._meta?.incVerify ?? INC_VERIFY_RUNS,
+            kept: null, // ③ {str, entry}: the last result kept
         };
         w._version = version;
     }
@@ -1730,7 +1739,8 @@ const pipe = {
     regexMs: 0, // → AFTER_REGEX: the regex scripts
     markdownMs: 0, // → AFTER_MARKDOWN: markdown fix-ups, quotes and showdown
     sanitizeMs: 0, // DOMPurify.sanitize()
-    htmlHits: 0, // ⑨ passes served from the HTML cache
+    htmlHits: 0, // passes served with stored HTML, from ⑨'s memory or ⑤'s database
+    savedHits: 0, // those of them served from ⑤
     htmlHitMs: 0, // what those passes still cost (placeholder markdown + sanitize)
     htmlStores: 0,
     paraPasses: 0, // ④ paragraph cache: streaming renders split at a paragraph boundary
@@ -1742,7 +1752,7 @@ let passT0 = null; // at our BEFORE_REGEX hook (null outside a timed pass)
 let passTk = null; // at the end of it
 let passT1 = null; // at our AFTER_REGEX hook
 let passT2 = null; // at our AFTER_MARKDOWN hook
-let passHtmlHit = false;
+let passHit = null; // where the pass's stored HTML came from ('html' ⑨, 'persist' ⑤), null without one
 const resetPipe = () => { for (const k of Object.keys(pipe)) if (k !== 'loadMs') pipe[k] = 0; }; // loadMs belongs to the chat
 const pipeTotal = () => pipe.hookMs + pipe.regexMs + pipe.markdownMs + pipe.sanitizeMs;
 /** Regex time as a share of the timed display renders (0..1), null before anything was timed. */
@@ -1785,8 +1795,9 @@ function wrapSanitize() {
             const t1 = passT1 ?? t2;
             pipe.passes++;
             notePass(passT0, t4);
-            if (passHtmlHit) { // stage times are of full passes only
+            if (passHit) { // stage times are of full passes only
                 pipe.htmlHits++;
+                if (passHit === 'persist') pipe.savedHits++;
                 pipe.htmlHitMs += t4 - passT0;
             } else {
                 pipe.hookMs += tk - passT0;
@@ -1855,10 +1866,12 @@ const resetFeel = () => { Object.assign(feel, FEEL_ZERO); };
 const recentPasses = [];
 const RECENT_PASSES_MS = 10000;
 const RECENT_PASSES_MAX = 1024;
-// The pass burst that ends at CHAT_CHANGED is the chat's first render, ⑨/⑤ hits included.
+// The pass burst that ends at CHAT_CHANGED is the chat's first render, ⑨/⑤ hits included (a new one starts when
+// SillyTavern empties the chat, see watchChatClear()).
 let passBurstStart = 0;
 let passLastEnd = -Infinity;
 function notePass(start, end) {
+    if (measurePass) return;
     if (start - passLastEnd > BURST_GAP_MS) passBurstStart = start;
     passLastEnd = end;
     recentPasses.push(start, end);
@@ -1955,7 +1968,7 @@ class Lru {
             this.map.delete(key);
             this.bytes -= old.size;
         }
-        this.map.set(key, { value, size });
+        this.map.set(key, { value, size, at: Date.now() });
         this.bytes += size;
     }
     trim(maxEntries, maxBytes) {
@@ -1973,7 +1986,8 @@ class Lru {
 const htmlMemo = new Lru();
 let htmlHit = null; // the HTML to return at AFTER_MARKDOWN for this pass
 /** The power_user settings that change the markdown stage, for the ⑨ key. */
-function pipeVersion(pu) {
+function pipeVersion() {
+    const pu = powerUserSettings;
     if (!pu) return '';
     const regexOff = extensionSettings.disabledExtensions?.includes?.('regex') ? 1 : 0; // no scripts run then
     return fnv1a([pu.auto_fix_generated_markdown, pu.encode_tags, pu.reasoning?.prefix, pu.reasoning?.suffix, pu.markdown_escape_strings, pu.allow_name2_display, regexOff].map(String).join('\u0000'));
@@ -1989,16 +2003,19 @@ let streamKey = null; // the ④ compromise key of the message this pass formats
 let paraSplit = null; // the paragraph-cache entry this pass split its markdown with, until the sanitizer
 let paraHeadPre = null; // the finished paragraphs' HTML after our AFTER_MARKDOWN hook: where the sanitizer splits
 const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'area', 'base', 'col', 'embed', 'source', 'track', 'wbr', 'param']);
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE = /^ {0,3}(`{3,}|~{3,}) *[^\s`~]*$/; // opens a code block, as showdown reads it: ```code``` on one line is inline code
 const LIST_ITEM = /^ {0,3}(?:[-*+]|\d+[.)])(?:\s|$)/;
 const INDENTED = /^[ \t]/; // continues the block above (a list item's paragraph, indented code)
 const TAG_START = /<(\/?)([a-zA-Z][\w-]*)/y;
-const REF_DEF = /^ {0,3}\[[^\]]+\]:\s/; // resolves across paragraphs: such a text is never split
+const REF_DEF = /^ {0,3}\[[^\]]+\]:/; // resolves across paragraphs: such a text is never split
+// What the next paragraph must not begin with: a setext underline belongs to the one before, and the sanitizer drops a
+// comment with the line break before it.
+const JOINS_HEAD = /^(?:[ \t]| {0,3}(?:=+|-+)\s*$| {0,3}<[!?])/;
 
 /**
- * Raw HTML on one line (outside fences and inline code), carried to the next: html.depth counts the tags left open,
- * html.comment is an open comment, html.tag a tag whose attributes go on to the next line. A paragraph boundary needs
- * all of them closed.
+ * Raw HTML on one line (outside fences and inline code), carried to the next: html.open names the tags left open,
+ * html.comment is an open comment, html.tag a tag whose attributes go on to the next line, html.broken a closing tag that
+ * is not the innermost open one's (the browser repairs such markup across paragraphs). A boundary needs none of them.
  */
 function scanHtml(line, html) {
     if (html.tag) html.tag.fresh = false;
@@ -2016,7 +2033,13 @@ function scanHtml(line, html) {
                 if (html.tag.fresh && line.slice(i).trim() && !line.includes('=', i)) html.tag = null;
                 return;
             }
-            if (line[end - 1] !== '/' && !VOID_TAGS.has(html.tag.name)) html.depth = Math.max(0, html.depth + (html.tag.close ? -1 : 1));
+            const { close, name } = html.tag;
+            if (close) {
+                if (html.open.at(-1) === name) html.open.pop();
+                else if (html.open.length) html.broken = true;
+            } else if (line[end - 1] !== '/' && !VOID_TAGS.has(name)) {
+                html.open.push(name);
+            }
             html.tag = null;
             i = end + 1;
         } else {
@@ -2040,39 +2063,45 @@ function scanHtml(line, html) {
  * {headEnd, tailStart}, null when the scanned part has none, false when the text must not be split.
  */
 export function paragraphCut(text, from = 0) {
-    let inFence = null; // the fence marker that has to close
+    let fence = null; // the marker that opened a code block and has to close it
+    let fresh = false; // the line after it: showdown closes a block no sooner
     let ticks = 0; // backticks outside fences: odd means an inline code span is open
-    const html = { depth: 0, comment: false, tag: null }; // raw HTML outside fences and inline code, see scanHtml()
-    let prev = 'blank'; // the last non-blank line: para (or heading) | list | quote | table | indent | fence
-    let pending = null; // headEnd of a blank line after a para or closed fence, until the next non-blank line
+    const html = { open: [], comment: false, tag: null, broken: false };
+    // the lines since the last blank one: null | para (or heading) | fence | other (a list, a quote, a table, indented
+    // code; a plain line after one of those goes on with it)
+    let block = null;
+    let pending = null; // headEnd of a blank line after a para or a closed fence, until the next non-blank line
     let cut = null;
     const n = text.length;
     for (let pos = from; pos < n;) {
         let nl = text.indexOf('\n', pos);
         if (nl < 0) nl = n;
-        const line = text.slice(pos, nl);
-        if (inFence !== null) {
-            const m = FENCE.exec(line);
-            if (m && m[1][0] === inFence[0] && m[1].length >= inFence.length && line.slice(m[0].length).trim() === '') inFence = null;
-            prev = 'fence';
+        let line = text.slice(pos, nl);
+        if (fence !== null) {
+            const closes = !fresh && line.replace(/^ {0,3}/, '').startsWith(fence);
+            fresh = false;
+            line = closes ? line.slice(line.indexOf(fence) + fence.length) : '';
+            if (closes) fence = null;
+            block = 'fence';
         } else if (line.trim() === '') {
-            if (pending === null && (prev === 'para' || prev === 'fence') && ticks % 2 === 0 && !html.depth && !html.comment && !html.tag) pending = pos - 1;
+            if (pending === null && (block === 'para' || block === 'fence') && ticks % 2 === 0 && !html.open.length && !html.comment && !html.tag && !html.broken) pending = pos - 1;
+            block = null;
         } else {
             if (pending !== null) {
-                if (!INDENTED.test(line) && !/^ {0,3}(?:=+|-+)\s*$/.test(line)) cut = { headEnd: pending, tailStart: pos }; // not a continuation or a setext underline
+                if (!JOINS_HEAD.test(line)) cut = { headEnd: pending, tailStart: pos };
                 pending = null;
             }
             if (REF_DEF.test(line)) return false;
-            const fence = FENCE.exec(line);
-            if (fence) {
-                inFence = fence[1];
-                prev = 'fence';
-            } else {
-                prev = INDENTED.test(line) ? 'indent' : LIST_ITEM.test(line) ? 'list' : line.charCodeAt(line.search(/\S/)) === 62 ? 'quote' : line.includes('|') ? 'table' : 'para';
-                for (let i = line.indexOf('`'); i >= 0; i = line.indexOf('`', i + 1)) ticks++;
-                scanHtml(line.replace(/`[^`]*`/g, ''), html);
+            const opens = FENCE.exec(line);
+            if (opens) {
+                [fence, fresh, block, line] = [opens[1], true, 'fence', ''];
+            } else if (block !== 'other') {
+                block = INDENTED.test(line) || LIST_ITEM.test(line) || /^\s*>/.test(line) || line.includes('|') ? 'other' : 'para';
             }
         }
+        for (let i = line.indexOf('`'); i >= 0; i = line.indexOf('`', i + 1)) ticks++;
+        // inline code holds no tags, but in raw HTML a backtick is a backtick
+        scanHtml(html.open.length || /^ {0,3}<\/?[a-zA-Z]/.test(line) ? line : line.replace(/`[^`]*`/g, ''), html);
         pos = nl + 1;
     }
     return cut; // a trailing blank line is no cut (the tail would be empty)
@@ -2125,6 +2154,7 @@ function paragraphSanitize(purify, orig, view, dirty, config) {
         view.pre = headPre;
         view.san = orig.call(purify, headPre, config);
     }
+    if (!view.san.trim()) return orig.call(purify, dirty, config); // nothing shown before the tail: its line break goes too
     const out = view.san + '\n' + orig.call(purify, tailPre, config);
     if (view.sanChecks > 0) {
         view.sanChecks--;
@@ -2144,8 +2174,7 @@ function paraOff(view, stage, whole, got) {
 
 // ---- MessageFormatter hooks: ⑤ persisted display cache, ⑨ HTML cache, ④ compromise mode ----
 
-let persistAvailable = false; // the hooks exist (recent SillyTavern)
-let htmlStageAvailable = false; // AFTER_MARKDOWN exists too (⑨ and the pipeline timing)
+let hooksAvailable = false; // SillyTavern has the MessageFormatter hooks (1.19.0 and later)
 let pending = null; // {id, key, input, html}: awaiting its result (id: ⑤'s row, null when nothing is stored)
 const streamViews = new Map(); // ④ compromise: "<messageId><m|r>" -> {at, prefix, out}
 /** ④'s per-generation state (both hold the streamed message's text). */
@@ -2174,13 +2203,14 @@ function depthAt(chat, i) {
 function resetPass() {
     resetPassKeepTiming();
     passT0 = passTk = passT1 = passT2 = null;
-    passHtmlHit = false;
+    passHit = null;
     paraSplit = paraHeadPre = null;
 }
 /** Cleared at AFTER_MARKDOWN; the pass timing stays for the sanitize wrapper. */
 function resetPassKeepTiming() {
     bypass = null;
-    streamApply = displayPass = passVolatile = false;
+    bypassOld = false;
+    passRest = streamApply = displayPass = passVolatile = false;
     pending = streamView = streamTail = streamKey = passChName = passStatic = passStaticTrim = passMessageId = htmlHit = null;
 }
 
@@ -2224,22 +2254,22 @@ function keyFor(mes, c, msg, context) {
     const placement = c.isReasoning ? ':r' : c.isUser ? ':u' : msg.extra?.type === 'narrator' ? ':n' : '';
     // before the |, ⑤'s row id: the text, its placement and speaker tell apart the messages of a chat; what follows
     // (scripts, names, depth, settings) replaces a message's row when it changes
-    return hash64(mes) + ':' + mes.length + placement + ':' + fnv1a(String(c.ch_name ?? c.characterName)) + '|' + displayVersion + ':' + names + depths + ':' + statics + ':' + pipeVersion(context.powerUserSettings);
+    return hash64(mes) + ':' + mes.length + placement + ':' + fnv1a(String(c.ch_name ?? c.characterName)) + '|' + displayVersion + ':' + names + depths + ':' + statics + ':' + pipeVersion();
 }
 
-/** A ⑨ hit (or ⑤'s stored HTML): the regex stage is bypassed and the stored HTML takes over at AFTER_MARKDOWN. */
-function serveHtml(html, source = 'html') {
+/** Shows stored HTML (source: 'html' ⑨, 'persist' ⑤; at: when it was made): regex is bypassed and it takes over at AFTER_MARKDOWN. */
+function serveHtml(html, source, at) {
     bypass = source;
+    bypassOld = at < statsSince;
     htmlHit = html;
-    passHtmlHit = true;
+    passHit = source;
     return HTML_PLACEHOLDER;
 }
 
 function installPersistHooks() {
     const mf = ctx().messageFormatter;
-    if (!mf || typeof mf.addHook !== 'function' || !mf.stage) return;
-    persistAvailable = true;
-    htmlStageAvailable = !!mf.stage.AFTER_MARKDOWN;
+    if (!mf) return;
+    hooksAvailable = true;
 
     // Before regex: ④ compromise mode for the streamed message; otherwise serve a stored ⑨ or ⑤ result.
     mf.addHook((mes, c) => {
@@ -2248,9 +2278,9 @@ function installPersistHooks() {
         queueMicrotask(resetPass); // should messageFormatting() throw between the hooks, the next task starts clean
         if (c.messageId < 0 || c.isSystem || inert) return mes;
         try {
-            if (htmlStageAvailable) passT0 = performance.now();
+            passT0 = performance.now();
             const out = beforeRegex(mes, c);
-            if (passT0 !== null) passTk = performance.now();
+            passTk = performance.now();
             return out;
         } catch (e) {
             fault(t`Serving a stored result`, e);
@@ -2258,17 +2288,22 @@ function installPersistHooks() {
             displayPass = passVolatile = true;
             return mes;
         }
-    }, { stage: mf.stage.BEFORE_REGEX, order: mf.order?.LATEST ?? 100 });
+    }, { stage: mf.stage.BEFORE_REGEX, order: mf.order.LATEST });
 
     function beforeRegex(mes, c) {
         passChName = c.ch_name ?? c.characterName ?? '';
         passMessageId = c.messageId;
-        const wantHtml = cfg.htmlMemo && htmlStageAvailable;
+        const wantHtml = cfg.htmlMemo;
         const wantPersist = cfg.persist && !c.isReasoning;
         const sp = liveStream();
         if (!sp && c.messageId === streamSkippedMsg) streamSkippedMsg = null; // the streamed message's final render
-        // the streamed message changes every tick: ④'s compromise mode or nothing; other messages are served as usual
-        if (sp && sp.messageId === c.messageId) return cfg.streamingSkip && cfg.streamingThrottle ? streamPass(mes, c) : mes;
+        if (sp && sp.messageId === c.messageId) { // it changes every tick: ④ or nothing; other messages are served as usual
+            if (!cfg.streamingSkip) return mes;
+            streamSkippedMsg = c.messageId; // see rerenderSkipped()
+            const out = cfg.streamingThrottle ? streamPass(mes, c) : mes;
+            passRest = !streamApply;
+            return out;
+        }
         if (!wantHtml && !wantPersist) return mes;
         const context = ctx(); // one snapshot for the whole hook
         const msg = context.chat?.[c.messageId];
@@ -2281,21 +2316,22 @@ function installPersistHooks() {
             const hit = htmlMemo.get(key);
             if (hit) {
                 if (id !== null && !measurePass && persistMem.get(id)?.k !== key && hit.value.length <= cfg.persistMaxLen) storePersisted(id, { k: key, h: hit.value }); // ⑤ learns it too
-                return serveHtml(hit.value);
+                return serveHtml(hit.value, 'html', hit.at);
             }
         }
         if (wantPersist) {
             const e = persistMem.get(id);
             if (e && e.k === key) {
-                if (e.h != null) { // stored HTML needs ⑨'s stage; without it, recompute
-                    if (wantHtml) {
-                        persistStats.hits++;
-                        return serveHtml(String(e.h), 'persist');
-                    }
-                } else {
-                    bypass = 'persist';
+                if (e.h == null) { // a text stored while ⑨ was off: with ⑨ on, the HTML made of it takes its place
                     persistStats.hits++;
+                    bypass = 'persist';
+                    bypassOld = e.at < statsSince;
+                    if (wantHtml && !measurePass) pending = { id, key, input: mes, html: true };
                     return e.same ? mes : String(e.v ?? mes);
+                }
+                if (wantHtml) { // without ⑨ its HTML is not shown: the message is formatted again
+                    persistStats.hits++;
+                    return serveHtml(String(e.h), 'persist', e.at);
                 }
             }
         }
@@ -2310,18 +2346,16 @@ function installPersistHooks() {
         const view = streamView;
         const p = pending; // null after a hit
         try {
-            if (htmlStageAvailable) ensureShowdownWrapped(); // the markdown stage comes next
+            ensureShowdownWrapped(); // the markdown stage comes next
             if (htmlHit !== null) return mes; // the placeholder passes through
             if (tail !== null) {
                 if (view) view.out = mes;
-                if (!htmlStageAvailable) resetPass();
                 return mes + tail;
             }
             if (p && !p.html) {
                 pending = null;
                 if (p.id !== null && !passVolatile && mes.length <= cfg.persistMaxLen) storePersisted(p.id, mes === p.input ? { k: p.key, same: 1 } : { k: p.key, v: mes });
             }
-            if (!htmlStageAvailable) resetPass();
             return mes;
         } catch (e) {
             fault(t`The step after the regex scripts`, e);
@@ -2329,9 +2363,8 @@ function installPersistHooks() {
             passVolatile = true;
             return tail !== null && htmlHit === null ? mes + tail : mes; // ④'s raw tail still follows the formatted lines
         }
-    }, { stage: mf.stage.AFTER_REGEX, order: mf.order?.EARLIEST ?? 0 });
+    }, { stage: mf.stage.AFTER_REGEX, order: mf.order.EARLIEST });
 
-    if (!htmlStageAvailable) return;
     // After markdown: serve the ⑨ hit, or store the HTML just made (⑨ in memory, ⑤ in IndexedDB).
     mf.addHook((mes) => {
         const now = performance.now();
@@ -2365,7 +2398,7 @@ function installPersistHooks() {
             }
         }
         return mes;
-    }, { stage: mf.stage.AFTER_MARKDOWN, order: mf.order?.EARLIEST ?? 0 });
+    }, { stage: mf.stage.AFTER_MARKDOWN, order: mf.order.EARLIEST });
     wrapSanitize();
     ensureShowdownWrapped();
 }
@@ -2404,10 +2437,12 @@ const fmtNeedles = (r) => {
     const q = (set) => set.map(s => JSON.stringify(s)).join(' | ');
     return terms.map(set => (set.length > 1 && terms.length > 1 ? `(${q(set)})` : q(set))).join(' & ');
 };
-// each call ②, ③ or ④ avoided would have cost the script's average run
-const avoided = (r) => r.skipped + r.hits + r.streamSkipped;
+// each call ②, ③, ④ or a stored result (⑨, ⑤) avoided would have cost the script's average run
+const avoided = (r) => r.skipped + r.hits + r.streamSkipped + r.bypass;
 const savedMs = (r) => avoided(r) * avgMs(r);
-const ineffective = (r) => r.calls >= INEFFECTIVE_RUNS && !r.seenMatched;
+/** Whether the script is in use as it ran: not turned off, edited or removed since. */
+const isLive = (r) => ensureInfo().live.has(r.key);
+const ineffective = (r) => r.calls >= INEFFECTIVE_RUNS && !r.seenMatched && !r.unseen && isLive(r);
 const NO_CONFLICTS = Object.freeze([]);
 let conflictsByLater = null; // later stat -> its conflicts, built once per conflictsRev
 let conflictsIndexed = -1;
@@ -2428,26 +2463,34 @@ const conflictText = (c) => (c.confirmed
     ? t`"${c.earlier.name}" runs first and removes what "${c.later.name}" would have matched: ${c.count} times`
     : t`"${c.earlier.name}" runs first and removes the literal "${c.later.name}" looks for: ${c.count} times (match not verified on long inputs)`);
 const spikeText = (sp) => t`Last spike: ${fmtMs(sp.ms)} ms on ${sp.len} characters, starting ${JSON.stringify(sp.head)}`;
-/** " (#12)": the message a spike happened on, when known. */
-const spikeMes = (sp) => (sp.messageId != null ? ` (#${sp.messageId})` : '');
+/** The message a spike happened on, null when unknown or while another chat is open (the number is another message there). */
+const spikeMessage = (sp) => (sp.messageId != null && sp.chat === persistChatKeyNow() ? sp.messageId : null);
+/** " (#12)": that message. */
+const spikeMes = (sp) => {
+    const id = spikeMessage(sp);
+    return id === null ? '' : ` (#${id})`;
+};
+/** A spike for the JSON report: without its chat's key, which names the character and the chat file. */
+const spikeData = (sp) => sp && { ms: sp.ms, len: sp.len, head: sp.head, messageId: spikeMessage(sp) };
 const fastText = (n) => t`⑥ fast path: ${n} runs without SillyTavern's callback`;
-/** Rows that never ran nor were skipped are left out of the table. */
-const active = (r) => r.calls + avoided(r) + r.bypass + r.fused > 0;
+/** Rows that never ran nor were skipped are left out of the table (with ① off, a script ⑧ turned off keeps its row). */
+const active = (r) => r.tripped || r.calls + avoided(r) + r.fused > 0;
 const badge = (text, title, cls = '', attrs = '') => ` <span class="rpk-badge interactable${cls ? ' ' + cls : ''}" role="button" tabindex="0"${attrs} title="${esc(title)}">${text}</span>`;
 /** A clickable icon of the panel: a button to screen readers, focusable, and Enter clicks it (SillyTavern's .interactable). */
 const icon = (cls, title) => `<span class="${cls} interactable" role="button" tabindex="0" title="${esc(title)}"></span>`;
 /** The older spikes, for the ⚡ tooltip, and where a click goes. */
-const spikeHistory = (r) => r.spikes.slice(1, 5).map(sp => '\n' + t`${fmtMs(sp.ms)} ms on ${sp.len} characters` + spikeMes(sp)).join('')
-    + (r.spike?.messageId != null ? '\n' + t`Click to scroll to message #${r.spike.messageId}` : '');
+const spikeHistory = (r, id) => r.spikes.slice(1, 5).map(sp => '\n' + t`${fmtMs(sp.ms)} ms on ${sp.len} characters` + spikeMes(sp)).join('')
+    + (id !== null ? '\n' + t`Click to scroll to message #${id}` : '');
 /** A row's warnings: words for the report, or badges for the panel. */
 function warnings(r, badges = false) {
     const conflicted = conflictsOf(r);
+    const spikeId = badges && r.spike ? spikeMessage(r.spike) : null;
     return [
         r.redos.severity === 'exp' && (badges ? badge('(a+)+', t`Exponential backtracking: ${redosReason(r.redos)}. ${redosSuggestion(r.redos)}`) : t`exponential backtracking (${redosReason(r.redos)})`),
         r.redos.severity === 'poly' && (badges ? badge('a*a*', t`Polynomial backtracking: ${redosReason(r.redos)}. ${redosSuggestion(r.redos)}`) : t`polynomial backtracking (${redosReason(r.redos)})`),
         r.fused > 0 && (badges ? badge('fuse', t`${r.fused} inputs over ${settings.fuseLen} characters were skipped by the fuse`) : t`fused`),
         r.tripped && (badges ? badge('off', t`Turned off by the circuit breaker: ${r.slowRuns} runs took over ${settings.breakerMs} ms. Click to turn it back on.`, 'rpk-undo', ` data-trip="${r.tripId}"`) : t`breaker`),
-        r.maxMs > SPIKE_MS && (badges ? badge('⚡', t`One run took ${fmtMs(r.maxMs)} ms (more than ${SPIKE_MS} ms)` + (r.spike ? '\n' + spikeText(r.spike) + spikeHistory(r) : ''), 'rpk-spike', r.spike?.messageId != null ? ` data-mesid="${r.spike.messageId}"` : '') : t`spike`),
+        r.maxMs > SPIKE_MS && (badges ? badge('⚡', t`One run took ${fmtMs(r.maxMs)} ms (more than ${SPIKE_MS} ms)` + (r.spike ? '\n' + spikeText(r.spike) + spikeHistory(r, spikeId) : ''), 'rpk-spike', spikeId !== null ? ` data-mesid="${spikeId}"` : '') : t`spike`),
         conflicted.length > 0 && (badges ? badge('⇅', conflicted.map(conflictText).join('\n')) : t`order conflict`),
         ineffective(r) && (badges ? badge('∅', t`Ran ${r.calls} times without ever matching: consider turning it off`) : t`no match`),
     ].filter(Boolean);
@@ -2461,9 +2504,9 @@ function buildSummary() {
     const skipped = sum('skipped');
     const hits = sum('hits');
     const streamSkipped = sum('streamSkipped');
-    const top = rows.find(r => r.calls > 0);
+    const top = rows.find(r => r.calls > 0 && isLive(r)); // what the advice is about: scripts in use
     const { chat } = ctx();
-    const persist = persistAvailable ? { entries: persistMem.size, bytes: persistMemBytes, dbRows: persistDbRows, dbBytes: persistDbBytes, maxMB: settings.persistDbMaxMB, loaded: persistLoaded, pending: persistPending.size + persistInFlight + persistForgetting, available: !persistDbFailed } : null;
+    const persist = hooksAvailable ? { entries: persistMem.size, bytes: persistMemBytes, dbRows: persistDbRows, dbBytes: persistDbBytes, maxMB: settings.persistDbMaxMB, loaded: persistLoaded, pending: persistPending.size + persistInFlight + persistForgetting, available: !persistDbFailed } : null;
     return {
         counts,
         invalid,
@@ -2473,7 +2516,7 @@ function buildSummary() {
         skipped,
         hits,
         streamSkipped,
-        skips: skipped + hits + streamSkipped,
+        skips: rows.reduce((acc, r) => acc + avoided(r), 0),
         bypass: sum('bypass'),
         htmlBypass: sum('htmlBypass'),
         fast: sum('fast'),
@@ -2483,8 +2526,8 @@ function buildSummary() {
         top,
         topShare: top && total > 0 ? top.totalMs / total * 100 : 0,
         usage: t`③ memory cache: ${memoLru.size} entries, ${(memoBytes / MB).toFixed(1)} of ${settings.memoMaxMB} MB`
-            + (htmlStageAvailable ? '. ' + t`⑨ HTML cache: ${htmlMemo.map.size} messages, ${(htmlMemo.bytes / MB).toFixed(1)} of ${settings.htmlMemoMaxMB} MB` : '')
-            + (persist ? '. ' + t`⑤ saved results: ${persist.entries} messages in this chat, ${(persist.dbBytes / MB).toFixed(1)} of ${settings.persistDbMaxMB} MB in all chats` : ''),
+            + (hooksAvailable ? '. ' + t`⑨ HTML cache: ${htmlMemo.map.size} entries, ${(htmlMemo.bytes / MB).toFixed(1)} of ${settings.htmlMemoMaxMB} MB` : '')
+            + (persist && settings.persist ? '. ' + t`⑤ saved results: ${persist.entries} of this chat, ${(persist.dbBytes / MB).toFixed(1)} of ${settings.persistDbMaxMB} MB in all chats` : ''),
         persist,
         pipe: pipelineSummary(),
         feel: { ...feel },
@@ -2497,12 +2540,13 @@ function pipelineSummary() {
     const total = pipeTotal();
     const pct = (ms) => (total > 0 ? Math.round(ms / total * 100) : 0);
     return {
-        available: htmlStageAvailable,
+        available: hooksAvailable,
         passes: pipe.passes,
         full,
         hookMs: pipe.hookMs, regexMs: pipe.regexMs, markdownMs: pipe.markdownMs, sanitizeMs: pipe.sanitizeMs, totalMs: total,
         hookPct: pct(pipe.hookMs), regexPct: pct(pipe.regexMs), markdownPct: pct(pipe.markdownMs), sanitizePct: pct(pipe.sanitizeMs),
         htmlHits: pipe.htmlHits,
+        savedHits: pipe.savedHits,
         htmlStores: pipe.htmlStores,
         htmlSavedMs: Math.max(0, pipe.htmlHits * avgPassMs() - pipe.htmlHitMs), // a hit still pays the placeholder markdown and the sanitizing
         paragraph: { passes: pipe.paraPasses, hits: pipe.paraHits, fallbacks: pipe.paraFallbacks },
@@ -2517,7 +2561,7 @@ const faultText = () => (inert
     ? t`⚠ Stopped after ${faultLog.count} internal errors: SillyTavern runs as without this extension until the page is reloaded. First: ${faultLog.first.where}: ${faultLog.first.message}`
     : t`⚠ Internal errors: ${faultLog.count}, each handled as SillyTavern alone would. First: ${faultLog.first.where}: ${faultLog.first.message}`);
 const pipeText = (p) => t`Display renders timed: ${p.full}, ${fmtMs(p.totalMs)} ms: regex ${p.regexPct}%, markdown ${p.markdownPct}%, sanitizing ${p.sanitizePct}%, this extension's own lookups ${p.hookPct}%`;
-const htmlText = (p) => t`⑨ HTML cache: ${p.htmlHits} renders reused, about ${fmtMs(p.htmlSavedMs)} ms saved`;
+const htmlText = (p) => t`Renders shown from stored HTML: ${p.htmlHits} (⑨ ${p.htmlHits - p.savedHits}, ⑤ ${p.savedHits}), about ${fmtMs(p.htmlSavedMs)} ms saved`;
 const paraText = (p) => t`④ paragraph cache: ${p.paragraph.hits} streaming renders reused the finished paragraphs' HTML and converted the last paragraph only (${p.paragraph.passes} renders were split)`
     + (p.paragraph.fallbacks ? ' ' + t`(${p.paragraph.fallbacks} messages went back to whole renders)` : '');
 /** The stutter figures in words: late frames, long tasks and the display renders inside them. */
@@ -2549,6 +2593,10 @@ let persistMemBytes = 0;
 const persistPending = new Map(); // rows waiting for the next flush, by id
 let persistFlushTimer = 0;
 let persistInFlight = 0; // rows of the running flush (the JSON's `pending` counts them)
+const persistBlind = new Set(); // ids stored before the chat's rows were read: an older row of theirs may be counted still
+let dbJobs = Promise.resolve();
+/** Runs a job that writes to the database after the ones before it: none counts rows another one is changing. */
+const inTurn = (job) => (dbJobs = dbJobs.then(job, job));
 let persistForgetting = 0; // deletions of deleted chats' rows under way (counted in `pending` too, see forgetChats())
 let persistLoaded = true; // this chat's rows have been read (or there is nothing to read)
 let persistLastAt = 0; // `at` is strictly increasing, so rows of the same millisecond still age in order
@@ -2600,19 +2648,26 @@ function openPersistDb() {
     return persistDbOpening;
 }
 
-/** Sums the stored rows' sizes from the index keys, plus the rows still pending (the scan cannot see them). */
+/** Sums the stored rows' sizes from the index keys, with the rows still pending in place of their older versions. */
 async function measurePersistDb(db) {
     let bytes = 0;
     let rows = 0;
+    const counted = new Map(); // id -> size of the open chat's rows, which can be stored again during the scan
     try {
-        await eachKey(storeOf(db).index('age').openKeyCursor(), (cur) => {
-            bytes += cur.key[1];
+        await eachKey(storeOf(db).index('age').openKeyCursor(), ({ key: [, n], primaryKey: id }) => {
+            if (persistPending.has(id)) return;
+            bytes += n;
             rows++;
+            if (persistChatKey !== null && id.startsWith(persistChatKey)) counted.set(id, n);
         });
     } catch { /* an unreadable store counts as empty */ }
-    for (const row of persistPending.values()) bytes += row.n;
+    for (const [id, row] of persistPending) {
+        bytes += row.n - (counted.get(id) ?? 0);
+        if (!counted.has(id)) rows++;
+    }
+    persistBlind.clear();
     persistDbBytes = bytes;
-    persistDbRows = rows + persistPending.size;
+    persistDbRows = rows;
     statsDirty = true;
 }
 
@@ -2631,12 +2686,13 @@ function persistIdOf(key) {
 /**
  * Reads the current chat's rows into persistMem, unless that chat is already read or being read. Called at a chat's
  * first display pass (SillyTavern prints a chat before CHAT_CHANGED), when #chat is emptied for the next chat, at
- * CHAT_CHANGED and once at start.
+ * CHAT_CHANGED, once at start and when ⑤ is switched (off: nothing is read or kept in memory).
  */
 function loadPersisted(context) {
-    const chatKey = persistChatKeyNow(context);
+    const chatKey = hooksAvailable && settings.persist ? persistChatKeyNow(context) : null;
     if (chatKey === persistChatKey) return;
     persistChatKey = chatKey;
+    persistBlind.clear();
     persistMem.clear();
     persistMemBytes = 0;
     persistLoaded = chatKey === null;
@@ -2658,7 +2714,7 @@ function loadPersisted(context) {
                         continue;
                     }
                     if (persistMem.has(row.id)) { // stored again during the read: the new row replaced it in the database
-                        countDb(-row.n, -1);
+                        if (persistBlind.delete(row.id)) countDb(-row.n, -1);
                         continue;
                     }
                     persistMem.set(row.id, row);
@@ -2676,13 +2732,18 @@ function loadPersisted(context) {
 }
 
 /**
- * SillyTavern empties #chat and sets the next chat's id before it fetches and prints that chat: reading the rows then
- * lets them serve the first render, as far as IndexedDB answers before the chat file arrives.
+ * SillyTavern empties #chat and sets the next chat's id before it fetches and prints that chat. Reading the rows then
+ * lets them serve the first render, as far as IndexedDB answers before the chat file arrives; and the renders from here
+ * on are the opening of a chat, whatever was rendered just before (a reply that streamed, another chat).
  */
 function watchChatClear() {
-    const el = globalThis.document?.getElementById('chat');
-    if (!el || typeof MutationObserver !== 'function') return;
-    new MutationObserver(() => { if (!el.firstElementChild) setTimeout(loadPersisted, 0); }).observe(el, { childList: true });
+    const el = document.getElementById('chat');
+    if (!el) return;
+    new MutationObserver(() => {
+        if (el.firstElementChild) return;
+        passLastEnd = lastCall = -Infinity;
+        setTimeout(loadPersisted, 0);
+    }).observe(el, { childList: true });
 }
 
 /** Keeps a message's result: in memory at once, in IndexedDB at the next flush. */
@@ -2695,13 +2756,14 @@ function storePersisted(id, fields) {
     persistMemBytes += row.n - (old?.n ?? 0);
     persistStats.stores++;
     if (persistDbFailed) return; // without IndexedDB the row lives as long as the chat is open
+    if (!old && !persistLoaded) persistBlind.add(id);
     countDb(row.n - (old?.n ?? 0), old ? 0 : 1);
     persistPending.set(id, row);
     if (!persistFlushTimer) persistFlushTimer = setTimeout(flushPersisted, FLUSH_MS);
 }
 
 /** Writes the pending rows in one transaction, then drops the oldest rows while the store is over its size limit. */
-async function flushPersisted() {
+const flushPersisted = () => inTurn(async () => {
     persistFlushTimer = 0;
     const db = await openPersistDb();
     if (!db) {
@@ -2725,7 +2787,7 @@ async function flushPersisted() {
         persistInFlight -= rows.length;
         statsDirty = true;
     }
-}
+});
 
 /** Deletes rows oldest first (all chats) until the store is under 90% of its limit. */
 async function evictPersisted(db) {
@@ -2746,28 +2808,38 @@ async function evictPersisted(db) {
     } catch (e) { console.warn('[RegexPerf] ⑤ could not drop old results', e); }
 }
 
-/** Deletes this chat's rows; how many there were. */
+/** Deletes this chat's rows, also while ⑤ is off; how many there were. */
 async function clearPersistedDb() {
-    const chatKey = persistChatKey;
-    const removed = persistMem.size;
-    const wasLoaded = persistLoaded;
-    persistLoadGen++; // a read still running puts nothing back
+    const chatKey = hooksAvailable ? persistChatKeyNow() : null;
+    if (chatKey === null) return 0;
+    const ids = new Set();
+    for (const [id, row] of persistPending) if (row.chat === chatKey) ids.add(id); // another chat's rows may be pending too
+    for (const id of ids) persistPending.delete(id);
+    forgetMemory(chatKey, ids);
+    await inTurn(async () => {
+        const db = await openPersistDb();
+        if (!db) return;
+        try {
+            const store = storeOf(db, 'readwrite');
+            await eachKey(store.index('chat').openKeyCursor(IDBKeyRange.only(chatKey)), ({ primaryKey: id }) => {
+                ids.add(id);
+                store.delete(id);
+            });
+            await txDone(store.transaction);
+            await measurePersistDb(db);
+        } catch (e) { console.warn('[RegexPerf] ⑤ could not clear the stored results', e); }
+    });
+    statsDirty = true;
+    return ids.size;
+}
+/** Drops the open chat's rows from memory if it is this one, adding their ids; a read still running puts nothing back. */
+function forgetMemory(chatKey, ids = null) {
+    if (chatKey !== persistChatKey) return;
+    if (ids) for (const id of persistMem.keys()) ids.add(id);
+    persistLoadGen++;
     persistLoaded = true;
-    for (const [id, row] of persistPending) if (row.chat === chatKey) persistPending.delete(id); // another chat's rows may be pending too
-    if (!persistDbFailed) countDb(-persistMemBytes, -persistMem.size);
     persistMem.clear();
     persistMemBytes = 0;
-    if (chatKey === null) return removed;
-    const db = await openPersistDb();
-    if (!db) return removed;
-    try {
-        const store = storeOf(db, 'readwrite');
-        await eachKey(store.index('chat').openKeyCursor(IDBKeyRange.only(chatKey)), (cur) => { store.delete(cur.primaryKey); });
-        await txDone(store.transaction);
-        if (!wasLoaded) await measurePersistDb(db); // rows not read yet were deleted too
-    } catch (e) { console.warn('[RegexPerf] ⑤ could not clear the stored results', e); }
-    statsDirty = true;
-    return removed;
 }
 
 /**
@@ -2776,7 +2848,7 @@ async function clearPersistedDb() {
  * listeners); the database is not created for it when ⑤ never opened it.
  */
 async function forgetChats(match) {
-    if (!persistAvailable || (!persistDb && !settings.persist)) return;
+    if (!hooksAvailable || (!persistDb && !settings.persist)) return;
     persistForgetting++;
     try {
         let changed = false;
@@ -2785,23 +2857,19 @@ async function forgetChats(match) {
             persistPending.delete(id);
             changed = true;
         }
-        if (persistChatKey !== null && match(persistChatKey)) { // the open chat's rows in memory, and a read still running
-            persistLoadGen++;
-            persistLoaded = true;
-            persistMem.clear();
-            persistMemBytes = 0;
-        }
-        const db = await openPersistDb();
-        if (!db) return;
-        const keys = [];
-        await eachKey(storeOf(db).index('chat').openKeyCursor(null, 'nextunique'), (cur) => { if (match(cur.key)) keys.push(cur.key); });
-        if (keys.length) {
-            const store = storeOf(db, 'readwrite');
-            for (const key of keys) store.delete(IDBKeyRange.bound(key + '\u0000', key + '\u0000\uffff')); // a row's id starts with its chat's key
-            await txDone(store.transaction);
-            changed = true;
-        }
-        if (changed) await measurePersistDb(db); // the usage is counted again (a row can be both stored and pending)
+        if (persistChatKey !== null && match(persistChatKey)) forgetMemory(persistChatKey);
+        await inTurn(async () => {
+            const db = await openPersistDb();
+            if (!db) return;
+            const keys = [];
+            await eachKey(storeOf(db).index('chat').openKeyCursor(null, 'nextunique'), (cur) => { if (match(cur.key)) keys.push(cur.key); });
+            if (keys.length) {
+                const store = storeOf(db, 'readwrite');
+                for (const key of keys) store.delete(IDBKeyRange.bound(key + '\u0000', key + '\u0000\uffff')); // a row's id starts with its chat's key
+                await txDone(store.transaction);
+            }
+            if (changed || keys.length) await measurePersistDb(db);
+        });
     } catch (e) {
         console.warn('[RegexPerf] ⑤ could not drop the results of a deleted chat', e);
     } finally {
@@ -2835,11 +2903,11 @@ function buildReportText() {
     const s = buildSummary();
     const c = s.counts;
     const lines = [
-        `Regex Perf Kit report (${new Date().toLocaleString()})`,
+        t`Regex Perf Kit report (${new Date().toLocaleString()})`,
         t`Since: ${new Date(statsSince).toLocaleTimeString()} / chat messages: ${s.chatLen}`,
         t`Scripts: ${c.total} total, ${c.active} active (${typeCounts(c)}), no literal ${c.noNeedle}, backtracking risk ${c.redos} (exponential ${c.redosExp})`,
-        t`Ran ${s.calls} times / ${fmtMs(s.total)} ms total | skipped ${s.skips} (prefilter ${s.skipped}, cache hits ${s.hits}, streaming ${s.streamSkipped}) | persistent cache bypasses ${s.bypass - s.htmlBypass} (hits ${persistStats.hits}, stored ${persistStats.stores})`
-            + (htmlStageAvailable ? ' | ' + t`HTML cache bypasses ${s.htmlBypass}` : ''),
+        t`Ran ${s.calls} times / ${fmtMs(s.total)} ms total | skipped ${s.skips - s.bypass} (prefilter ${s.skipped}, cache hits ${s.hits}, streaming ${s.streamSkipped}) | persistent cache bypasses ${s.bypass - s.htmlBypass} (hits ${persistStats.hits}, stored ${persistStats.stores})`
+            + (hooksAvailable ? ' | ' + t`HTML cache bypasses ${s.htmlBypass}` : ''),
         s.calls
             ? t`Estimated time saved: ≈${fmtMs(s.saved)} ms (${s.skips} skipped runs × each script's average run time)`
             : t`Estimated time saved: not available yet (no measured runs)`,
@@ -2865,7 +2933,7 @@ function buildReportText() {
     });
     if (conflicts.size) {
         lines.push('', t`Order conflicts (an earlier script removed what a later one looks for)`);
-        for (const c of conflicts.values()) lines.push(`${conflictText(c)}, e.g. ${JSON.stringify(c.sample)}`);
+        for (const c of conflicts.values()) lines.push(t`${conflictText(c)}, e.g. ${JSON.stringify(c.sample)}`);
     }
     const spikes = s.rows.filter(r => r.spike);
     if (spikes.length) {
@@ -2918,7 +2986,7 @@ function buildReportData() {
             matched: r.matched, changed: r.changed, skips: r.skipped, hits: r.hits, streamSkips: r.streamSkipped, fastRuns: r.fast, incrementalRuns: r.incremental,
             sampled: (!!settings.profilerSampling && r.seen > SAMPLE_AFTER) || s.pipe.light, // runs, totals, matched and changed are scaled from 1 run in 8 (64 when adaptive)
             redos: r.redos, fused: r.fused, broken: r.broken, tripped: r.tripped,
-            literal: r.needle?.terms ?? [], literalReason: r.needle?.reason ?? null, minLength: r.needle?.minLen ?? 0, warnings: warnings(r), spike: r.spike, spikes: r.spikes,
+            literal: r.needle?.terms ?? [], literalReason: r.needle?.reason ?? null, minLength: r.needle?.minLen ?? 0, warnings: warnings(r), spike: spikeData(r.spike), spikes: r.spikes.map(spikeData),
         })),
     };
 }
@@ -2941,41 +3009,53 @@ async function turnOffByName(name) {
     const want = name.trim().toLowerCase();
     if (!want) return t`Usage: /regexperf off <script name>`;
     // each script by its own name: scripts sharing a pattern share a table row, not this command
-    const scripts = readGroups().flatMap(([, list]) => list).filter(s => s?.findRegex && !s.disabled).map(s => ({ ids: s.id ? [s.id] : [], name: s.scriptName || t`(no name)` }));
-    const found = scripts.filter(r => r.name.toLowerCase() === want);
-    const hits = found.length ? found : scripts.filter(r => r.name.toLowerCase().includes(want));
-    if (hits.length !== 1) return hits.length ? t`"${name}" matches several scripts: ${hits.map(r => r.name).join(', ')}` : t`"${name}" is not in the Regex extension's list.`;
-    const done = await scriptAction(hits[0], true);
+    const scripts = readGroups().filter(g => g.runs).flatMap(g => g.list).filter(s => s?.findRegex).map(s => ({ ids: s.id ? [s.id] : [], name: s.scriptName || t`(no name)`, off: !!s.disabled }));
+    const matching = (test) => {
+        const all = scripts.filter(s => test(s.name.toLowerCase()));
+        const on = all.filter(s => !s.off);
+        return on.length ? on : all;
+    };
+    const exact = matching(n => n === want);
+    const hits = exact.length ? exact : matching(n => n.includes(want));
+    if (!hits.length) return t`"${name}" is not in the Regex extension's list.`;
+    if (hits.length > 1) return t`"${name}" matches several scripts: ${hits.map(r => r.name).join(', ')}`;
+    const [hit] = hits;
+    if (hit.off) return t`Already off: ${hit.name}`;
+    const done = await scriptAction(hit, true);
     renderPanel();
-    return done ? t`Turned off: ${hits[0].name}` : t`"${hits[0].name}" is not in the Regex extension's list.`;
+    return done ? t`Turned off: ${hit.name}` : t`"${hit.name}" is not in the Regex extension's list.`;
 }
 
 // ---- Lint and saving through the engine ----
 
+/** Prints the open chat again, as SillyTavern does after a change of a script; not while a reply is under way. */
+async function printChat() {
+    const { chatId, reloadCurrentChat } = ctx();
+    if (chatId && !underway()) await reloadCurrentChat();
+}
+
 /**
- * Saves a change to the scripts with these ids through the engine; false where SillyTavern lacks saveScriptsByType.
- * The script objects change in place: the Regex drawer's rows hold them and save them back as they are.
+ * Saves a change to the scripts with these ids through the engine; whether there were any. The script objects change in
+ * place: the Regex drawer's rows hold them and save them back as they are. When one shows in the chat, it is printed again.
  */
 async function saveScript(ids, patch) {
-    if (typeof engine.saveScriptsByType !== 'function' || typeof getScriptsByType !== 'function' || !SCRIPT_TYPES) return false;
-    let saved = false;
+    const changed = [];
     for (const type of Object.values(SCRIPT_TYPES)) {
-        const list = getScriptsByType(type, { allowedOnly: false }) ?? [];
+        const list = getScriptsByType(type, { allowedOnly: false });
         const mine = list.filter(s => ids.includes(s?.id));
         if (!mine.length) continue;
         for (const s of mine) Object.assign(s, patch);
         await engine.saveScriptsByType(list, type);
-        saved = true;
+        changed.push(...mine);
     }
-    if (!saved) return false;
     if ('disabled' in patch) { // the drawer's switch for each script, as its own click would leave it
-        for (const id of ids) {
+        for (const { id } of changed) {
             const box = document.getElementById(id)?.querySelector('.disable_regex');
             if (box) box.checked = !!patch.disabled;
         }
     }
-    markDirty();
-    return true;
+    if (changed.some(s => s.markdownOnly)) await printChat();
+    return changed.length > 0;
 }
 
 // The findings that depend on a script alone, per script info (a rebuild makes new infos): the panel lints on every
@@ -2988,7 +3068,7 @@ function lintRows() {
     const rows = [];
     for (const info of ensureInfo().map.values()) {
         const stat = stats.get(info.statKey);
-        if (!info.flags.includes('g') && stat?.moreMatches >= 3) {
+        if (!info.flags.includes('g') && stat?.moreMatches >= MORE_MATCHES) {
             rows.push({ rule: 'missing-g', info, text: t`Matched more than once in a message, but without the g flag only the first match is replaced`, fix: lintFix(info, t`Add g`, withG(info.find)) });
         }
         let fixed = lintFixed.get(info);
@@ -3003,6 +3083,7 @@ const lintFix = (info, label, findRegex) => (findRegex && info.ids.length ? { la
 
 /** find with the g flag as SillyTavern reads it, the pattern itself unchanged (/path/to has no flag list); null when no form gives that. */
 function withG(find) {
+    if (find === null) return null; // the scripts sharing the pattern write it differently
     const { re } = compile(find);
     return [find + 'g', `/${find}/g`].find((to) => {
         const g = compile(to).re;
@@ -3016,22 +3097,24 @@ function lintScript(info) {
     const { find } = info;
     const bad = [...new Set(info.refs.filter(r => !r.ok).map(r => r.ref))];
     if (bad.length) rows.push({ rule: 'group-ref', info, text: t`Group references the pattern cannot fill: ${bad.join(' ')}`, fix: null });
-    if (/\\\\[nrtsdwb]/.test(find)) rows.push({ rule: 'double-escape', info, text: t`Double escapes such as \\\\n in the pattern (a JSON copy): they match a backslash and a letter, not a newline`, fix: lintFix(info, t`Unescape`, find.replace(/\\\\([nrtsdwb])/g, '\\$1')) });
+    // a JSON copy doubles every backslash: where a single one is left, \\n is a backslash and an n on purpose
+    if (/\\\\[nrtsdwb]/.test(find) && find.match(/\\+/g).every(run => run.length % 2 === 0)) {
+        const plain = find.replace(/\\\\/g, '\\');
+        rows.push({ rule: 'double-escape', info, text: t`Double escapes such as \\\\n in the pattern (a JSON copy): they match a backslash and a letter, not a newline`, fix: lintFix(info, t`Unescape`, compile(plain).re ? plain : null) });
+    }
     const compat = [];
     if (/\(\?<[=!]/.test(info.source)) compat.push(t`lookbehind`);
     const names = info.source.match(/\(\?<([^>=!][^>]*)>/g) ?? [];
     if (new Set(names).size < names.length) compat.push(t`duplicate group names`);
     if (compat.length) rows.push({ rule: 'browser-compat', info, text: t`Not supported by every browser: ${compat.join(', ')} (invalid in older browsers, such as Safari and iOS before 16.4 for lookbehind and 17 for duplicate group names, where the script does nothing)`, fix: null });
-    if (info.shared) rows.push({ rule: 'duplicate', info, text: t`Several scripts share this pattern (${info.name}): one wrapper serves all of them, so ③ and ④ apply only when they suit every one`, fix: null });
+    if (info.shared) rows.push({ rule: 'duplicate', info, text: t`Several scripts share this pattern (${info.name}): they are handled as one, so ③ and ⑥ apply only while their replacements and trim strings are the same`, fix: null });
     return rows;
 }
 
-/** A yes/no popup; true without SillyTavern's popups. */
+/** A yes/no popup. */
 async function confirmPopup(html) {
     const { callGenericPopup, POPUP_TYPE } = ctx();
-    if (typeof callGenericPopup !== 'function') return true;
-    const r = await callGenericPopup(html, POPUP_TYPE?.CONFIRM ?? 2);
-    return r === 1 || r === true;
+    return await callGenericPopup(html, POPUP_TYPE.CONFIRM) === 1; // POPUP_RESULT.AFFIRMATIVE
 }
 
 // ---- What is on screen ----
@@ -3125,14 +3208,14 @@ function updateListBadges() {
             }
             const text = chipText(stat, total);
             if (chip.textContent !== text) chip.textContent = text;
-            const title = warnings(stat).join(', ');
+            const title = [text, ...warnings(stat)].join('\n'); // a narrow list cuts the chip
             if (chip.title !== title) chip.title = title;
         }
     }
     forgetChipEdits();
 }
 
-const COUNTERS = ['calls', 'totalMs', 'maxMs', 'replMs', 'matched', 'changed', 'skipped', 'hits', 'streamSkipped', 'bypass', 'htmlBypass', 'fast', 'incremental', 'seen', 'seenMatched', 'fused', 'broken', 'slowRuns', 'moreMatches', 'spike', 'spikes'];
+const COUNTERS = ['calls', 'totalMs', 'maxMs', 'replMs', 'matched', 'changed', 'skipped', 'hits', 'streamSkipped', 'bypass', 'htmlBypass', 'fast', 'incremental', 'seen', 'seenMatched', 'unseen', 'fused', 'broken', 'slowRuns', 'moreMatches', 'spike', 'spikes'];
 const FEATURES_OFF = { profiler: false, prefilter: false, memo: false, htmlMemo: false, persist: false, fastPath: false, breaker: false, adaptive: false };
 const CACHES_OFF = { profiler: false, memo: false, htmlMemo: false, persist: false, breaker: false, adaptive: false }; // per row: ② as set
 
@@ -3142,9 +3225,9 @@ const MEASURE_SLICE_MS = 12;
 let measureBusy = false; // a measurement is running or about to start: one at a time, whichever control asked
 let measurePass = false; // a measurement is formatting a message: ⑤ and ⑨ serve it but store nothing
 const BUSY = Symbol('busy'); // measureAlone(): another measurement is under way
-const CHANGED = Symbol('changed'); // measureOpenChat(): another chat opened while it ran
+const CHANGED = Symbol('changed'); // measureChat(): the chat was opened again or got other messages, or another one opened
 const CANCELLED = Symbol('cancelled'); // measureChat(): the measure button was clicked again
-const STOP = Symbol('stop'); // thrown inside measureChat() to leave its passes
+let chatChanges = 0; // CHAT_CHANGED events so far
 let measureStop = false; // the running measurement ends before its next message
 let measureDone = 0; // the running measurement's progress, 0 to 1
 
@@ -3153,10 +3236,13 @@ let measureDone = 0; // the running measurement's progress, 0 to 1
  * user's settings, and returns both times. With a stat, both passes run with the caches off and the second without
  * that pattern: {with, without}. Yields every MEASURE_SLICE_MS of formatting; the features are off through cfg only
  * while a message is formatted, so renders in between get the user's settings, and the stats are restored afterwards.
+ * CANCELLED or CHANGED when it was stopped, null for an empty chat.
  */
 async function measureChat(without = null) {
     const { chat, messageFormatting } = ctx();
     if (!chat?.length || typeof messageFormatting !== 'function') return null;
+    const count = chat.length;
+    const changes = chatChanges;
     const pause = () => globalThis.scheduler?.yield?.() ?? new Promise(resolve => setTimeout(resolve, 0));
     const over = (changes) => Object.assign(Object.create(settings), changes);
     const stageSnap = () => [pipe.regexMs, pipe.markdownMs, pipe.sanitizeMs, pipe.htmlHitMs, pipe.htmlHits, pipe.hookMs];
@@ -3165,9 +3251,10 @@ async function measureChat(without = null) {
         const before = stageSnap();
         let over16 = 0; // messages over a frame on their own
         let slice = performance.now();
-        for (let i = 0; i < chat.length; i++) {
-            if (measureStop) throw STOP;
-            measureDone = (pass + i / chat.length) / 2;
+        for (let i = 0; i < count; i++) {
+            if (measureStop) throw CANCELLED;
+            if (chatChanges !== changes || chat.length !== count) throw CHANGED;
+            measureDone = (pass + i / count) / 2;
             const m = chat[i];
             const text = m?.extra?.display_text ?? m?.mes; // what SillyTavern shows (a translation, say)
             cfg = config;
@@ -3194,14 +3281,13 @@ async function measureChat(without = null) {
         }
         const after = stageSnap();
         const [regex, markdown, sanitize, hitMs, hits, hook] = after.map((v, k) => v - before[k]);
-        return { total, over16, stages: htmlStageAvailable ? { regex, markdown, sanitize, hitMs, hits, hook } : null };
+        return { total, over16, stages: hooksAvailable ? { regex, markdown, sanitize, hitMs, hits, hook } : null };
     };
     const saved = new Map([...stats].map(([k, stat]) => [k, COUNTERS.map(c => (Array.isArray(stat[c]) ? [...stat[c]] : stat[c]))]));
     const zero = (c) => (c === 'spikes' ? [] : c === 'spike' ? null : 0); // a stat first seen during the measurement
     const savedPersist = { ...persistStats };
     const savedPipe = { ...pipe };
     const savedFeel = { ...feel };
-    const savedPasses = recentPasses.slice();
     const savedConflicts = new Map([...conflicts].map(([k, c]) => [k, { ...c }]));
     const savedLight = adaptiveLight;
     const resets = statsResets;
@@ -3210,22 +3296,21 @@ async function measureChat(without = null) {
     const span = [performance.now(), Infinity]; // see inMeasurement()
     measureSpans.push(span);
     if (measureSpans.length > MEASURE_SPANS_KEPT) measureSpans.shift();
-    let cancelled = false;
+    let stopped = null;
     try {
         first = await render(0, without ? null : times, null, over(without ? CACHES_OFF : FEATURES_OFF));
         second = await render(1, null, without, over(without ? CACHES_OFF : { profiler: false, adaptive: false }));
     } catch (e) {
-        if (e !== STOP) throw e;
-        cancelled = true;
+        if (e !== CANCELLED && e !== CHANGED) throw e;
+        stopped = e;
     } finally {
         span[1] = performance.now();
-        recentPasses.splice(0, recentPasses.length, ...savedPasses);
         if (statsResets !== resets) { // "Reset stats" meanwhile: what the measurement counted since goes too
             resetStats();
         } else {
             for (const [k, stat] of stats) COUNTERS.forEach((c, i) => { stat[c] = saved.get(k)?.[i] ?? zero(c); });
             Object.assign(persistStats, savedPersist);
-            Object.assign(pipe, savedPipe);
+            Object.assign(pipe, savedPipe, { loadMs: pipe.loadMs }); // a chat may have been opened meanwhile
             Object.assign(feel, savedFeel);
             adaptiveLight = savedLight;
             conflicts.clear();
@@ -3233,15 +3318,16 @@ async function measureChat(without = null) {
             conflictsRev++;
         }
     }
-    if (cancelled) return CANCELLED;
+    if (stopped) return stopped;
     if (without) return { with: first.total, without: second.total };
     return {
-        messages: chat.length, off: first.total, on: second.total, slowest: times.sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_MESSAGES),
+        messages: count, off: first.total, on: second.total, slowest: times.sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_MESSAGES),
         over16: { off: first.over16, on: second.over16 },
         stages: first.stages && second.stages ? { off: first.stages, on: second.stages } : null,
     };
 }
 
+const STUBBORN_MS = 100; // of regex in the whole chat's render, for the verdict to speak of it
 /**
  * A measurement's verdict in words a user can act on: whether the saving can be felt, the regex stage's share of the
  * render, and SillyTavern's own settings when regex is not the cost.
@@ -3262,10 +3348,17 @@ export function measureVerdict(m) {
     }
     if (m.over16) lines.push(t`Messages over a frame (${Math.round(FRAME_BUDGET_MS)} ms) on their own: ${m.over16.off} → ${m.over16.on}.`);
     const sameOver16 = m.over16?.on === m.over16?.off;
-    const unfelt = savedMs < FRAME_BUDGET_MS && sameOver16;
+    const slower = savedMs <= -FRAME_BUDGET_MS;
+    // most of a render that can be felt is regex, and the features take little off it (scripts with changing macros, say)
+    const stubborn = !slower && regexPart >= 0.5 && share < 0.1 && m.off * regexPart >= STUBBORN_MS;
+    const unfelt = !slower && !stubborn && savedMs < FRAME_BUDGET_MS && sameOver16;
     // A saving of a few ms is noise, the stage split is not: with a negligible regex share, any saving came from ⑨.
     const negligible = regexPart !== null && regexPart < ADAPTIVE_SHARE && sameOver16;
-    if (unfelt) {
+    if (slower) {
+        lines.push(t`This time the render took longer with the features on: measure again, and turn features off if it stays so.`);
+    } else if (stubborn) {
+        lines.push(t`The regex stage is most of this render, and the features save little of it: the scripts at the top of the table are what to fix or turn off.`);
+    } else if (unfelt) {
         lines.push(t`The saving is under one frame for the whole chat: nothing a user can feel here. The extension costs nothing either; the profiler is what remains useful.`);
     } else if (share < 0.1 && perMsg > FRAME_BUDGET_MS) {
         lines.push(t`The regex stage is not the cost in this chat: each message still takes over a frame to render with every feature on.`);
@@ -3273,8 +3366,8 @@ export function measureVerdict(m) {
         lines.push(t`The regex stage was under 2% of the render with the features off: ②③④⑥ have little to save here; what was saved came from ⑨.`);
     }
     // an unfelt saving makes the share noise, so the settings hint goes with it
-    if (unfelt || negligible || perMsg > FRAME_BUDGET_MS || share < 0.1) {
-        lines.push(t`What helps more: User Settings → "# Messages to Load" at 50–100 (fewer renders when a chat opens) and "Streaming FPS" at 10–15 (fewer renders while streaming).`);
+    if (unfelt || negligible || perMsg > FRAME_BUDGET_MS || (share < 0.1 && !slower && !stubborn)) {
+        lines.push(t`What helps more: User Settings → "# Msg. to Load" at 50–100 (fewer renders when a chat opens) and "Streaming FPS" at 10–15 (fewer renders while streaming).`);
     }
     return lines;
 }
@@ -3297,13 +3390,10 @@ async function measureAlone(fn) {
     }
 }
 
-/** measureChat() on the open chat: null for an empty chat, CHANGED (nothing kept) when another chat opened meanwhile. */
+/** measureChat(), its result kept for the open chat. */
 async function measureOpenChat(without = null) {
-    const chat = persistChatKeyNow();
     const m = await measureChat(without);
-    if (!m || m === CANCELLED) return m;
-    if (persistChatKeyNow() !== chat) return CHANGED;
-    measuredChat = chat;
+    if (isResult(m)) measuredChat = persistChatKeyNow();
     return m;
 }
 
@@ -3316,13 +3406,16 @@ async function measureNow() {
 }
 
 /** What a measurement's outcome says when it is not a result. */
-const measureNote = (m) => (m === BUSY ? t`A measurement is already running.` : m === CHANGED ? t`Another chat opened during the measurement: nothing was kept.` : m === CANCELLED ? t`Measurement cancelled.` : t`Nothing to measure: the chat is empty.`);
+const measureNote = (m) => (m === BUSY ? t`A measurement is already running.` : m === CHANGED ? t`The chat changed during the measurement: nothing was kept.` : m === CANCELLED ? t`Measurement cancelled.` : t`Nothing to measure: the chat is empty.`);
 /** Whether a measurement's outcome is a result (not BUSY, CHANGED, CANCELLED or null). */
 const isResult = (m) => !!m && typeof m === 'object';
 
 function resetStats() {
     statsResets++;
-    stats.clear();
+    for (const [key, stat] of stats) { // a script ⑧ turned off stays off, with its long runs as the reason
+        if (!stat.tripped) stats.delete(key);
+        else for (const c of COUNTERS) if (c !== 'slowRuns') stat[c] = c === 'spikes' ? [] : c === 'spike' ? null : 0;
+    }
     rowMeasures.clear();
     conflicts.clear();
     conflictsRev++;
@@ -3441,7 +3534,7 @@ const settingsHtml = () => `
           ${limit('breakerCount', t`⑧ Breaker: long runs that turn the script off`)}
           ${limit('htmlMemoMaxEntries', t`⑨ HTML cache entries`, t`Oldest formatted messages are dropped beyond this many.`)}
           ${limit('htmlMemoMaxMB', t`⑨ HTML cache memory (MB)`, t`Oldest formatted messages are dropped beyond this estimated size.`)}
-          ${limit('loadHintMs', t`Hint about "# Messages to Load" when opening a chat takes longer than (ms)`, t`Shown once per session as a toast.`)}
+          ${limit('loadHintMs', t`Hint about "# Msg. to Load" when opening a chat takes longer than (ms)`, t`Shown once per session as a toast.`)}
           ${limit('autoMeasure', t`Measure automatically when a chat opens`, t`Runs "Measure on this chat" once after a chat opens.`, 'checkbox')}
           ${limit('lint', t`Lint the scripts`, t`Missing g, group references the pattern cannot fill, double escapes, browser support, duplicate patterns. Shown under Lint; a fix is applied only when you confirm it.`, 'checkbox')}
           ${limit('listBadges', t`Show each script's cost in the Regex extension's list`, t`A chip after the script name: total ms, share of all regex time, and the marks of the table.`, 'checkbox')}
@@ -3490,7 +3583,7 @@ const settingsHtml = () => `
       <details class="rpk-tips" data-section="tips">
         <summary>${t`What SillyTavern's own settings can do`}</summary>
         <ul>
-          <li>${t`<b>User Settings → "# Messages to Load"</b>: how many messages are rendered (= regex applied) when a chat opens. 0 = all. 50–100 makes loading much faster.`}</li>
+          <li>${t`<b>User Settings → "# Msg. to Load"</b>: how many messages are rendered (= regex applied) when a chat opens. 0 = all. 50–100 makes loading much faster.`}</li>
           <li>${t`<b>User Settings → "Streaming FPS"</b>: screen updates per second while streaming. Every update runs all display regexes, so 10–15 reduces lag.`}</li>
           <li>${t`Turn on <b>"Alter Chat Display"</b> for display scripts and <b>"Alter Outgoing Prompt"</b> for prompt scripts. Scripts with neither run when a message is saved and are not skipped while streaming.`}</li>
         </ul>
@@ -3544,7 +3637,7 @@ function renderHeadStatus() {
         : !patched ? t`⚠ Not supported by this SillyTavern`
             : faultLog.count ? t`⚠ Internal errors: ${faultLog.count}`
                 : wrapperWarning ? t`⚠ Another extension wraps the regex engine`
-                    : persistAvailable && settings.persist && persistDbFailed ? t`⚠ ⑤ storage unavailable` : '';
+                    : hooksAvailable && settings.persist && persistDbFailed ? t`⚠ ⑤ storage unavailable` : '';
     if (measureBusy) text = (measureStop ? t`Cancelling...` : t`Measuring ${Math.floor(measureDone * 100)}%`) + (text ? ' ' + text : '');
     setContent(ui.headStatus, text, 'textContent');
 }
@@ -3557,8 +3650,12 @@ function showMeasureProgress() {
 }
 
 function renderPanel() {
-    if (!ui) return;
+    if (ui) keepFocus(drawPanel);
+}
+let drawnInfo = null; // the script info the panel shows
+function drawPanel() {
     panelDirty = false;
+    drawnInfo = ensureInfo();
     renderHeadStatus();
     const s = buildSummary();
     const c = s.counts;
@@ -3568,14 +3665,15 @@ function renderPanel() {
         lines.push(dim(t`Patterns to look at: no fixed text ${c.noNeedle}, backtracking risk ${c.redos} (exponential ${c.redosExp}).`));
     }
     const breakdown = t`prefilter ${s.skipped}, cache ${s.hits}, streaming ${s.streamSkipped}`
-        + (htmlStageAvailable ? ', ' + t`HTML cache ${s.htmlBypass}` : '') + (persistAvailable ? ', ' + t`saved results ${s.bypass - s.htmlBypass}` : '');
-    if (!s.calls && !s.skips && !s.bypass) {
-        lines.push(dim(t`No runs measured yet. Render a message or reopen the chat.`));
+        + (hooksAvailable ? ', ' + t`HTML cache ${s.htmlBypass}` : '') + (hooksAvailable ? ', ' + t`saved results ${s.bypass - s.htmlBypass}` : '');
+    if (!settings.profiler) lines.push(t`① is off: runs are neither counted nor timed.`);
+    if (!s.calls && !s.skips) {
+        if (settings.profiler) lines.push(dim(t`No runs measured yet. Render a message or reopen the chat.`));
     } else {
         lines.push(t`Regex ran ${fig('runs', s.calls)} times, ${fig('ms', fmtMs(s.total) + ' ms')} in total.`);
         lines.push(s.calls
-            ? t`${fig('skipped', s.skips + s.bypass)} runs were skipped (${breakdown}), saving about ${fig('saved', fmtMs(s.saved) + ' ms')}.`
-            : t`${fig('skipped', s.skips + s.bypass)} runs were skipped (${breakdown}). The time saved is known once some runs have been measured.`);
+            ? t`${fig('skipped', s.skips)} runs were skipped (${breakdown}), saving about ${fig('saved', fmtMs(s.saved) + ' ms')}.`
+            : t`${fig('skipped', s.skips)} runs were skipped (${breakdown}). The time saved is known once some runs have been measured.`);
         if (s.fast) lines.push(dim(fastText(s.fast)));
     }
     if (s.pipe.available && s.pipe.full) {
@@ -3623,7 +3721,7 @@ function renderPanel() {
         setContent(ui.more, rows.length > TABLE_MAX_ROWS ? t`Showing ${TABLE_MAX_ROWS} of ${rows.length} scripts: the name filter finds the others.` : '', 'textContent');
     }
 
-    setContent(ui.note, !persistAvailable
+    setContent(ui.note, !hooksAvailable
         ? t`⑤, the compromise mode and the name-macro options of ③ and ⑥ need a SillyTavern with the MessageFormatter hooks.`
         : settings.persist && persistDbFailed ? t`⑤: IndexedDB is not available in this browser: results are kept only while the chat is open.`
             : settings.persist ? t`⑤ is on: display results are saved in the browser (IndexedDB) and served when the chat opens again. Changing a script invalidates them automatically.` : '', 'textContent');
@@ -3648,15 +3746,15 @@ function renderRows(s, ranks) {
         const actions = (m ? `<span class="rpk-row-ms" title="${esc(t`Without this script the chat renders in ${fmtMs(m.without)} ms instead of ${fmtMs(m.with)} ms (③, ⑤ and ⑨ off)`)}">${m.with >= m.without ? '−' : '+'}${fmtMs(Math.abs(m.with - m.without))} ms</span>` : '')
             + icon('rpk-measure-row fa-solid fa-stopwatch', t`Measure this chat without this script`)
             + (r.spike ? ' ' + icon('rpk-repro fa-solid fa-copy', t`Copy a repro of the newest spike (pattern, input length and head) for a bug report`) : '')
-            + (r.ids.length ? editIcon() + ' ' + icon('rpk-off fa-solid fa-power-off', t`Turn this script off`) : '');
-        return `<tr class="${cls}${r.ids.length ? ' rpk-script' : ''}" title="${esc(r.src)}" data-i="${i}">
+            + (r.ids.length ? editIcon() + (isLive(r) ? ' ' + icon('rpk-off fa-solid fa-power-off', t`Turn this script off`) : '') : '');
+        return `<tr class="${cls}${r.ids.length ? ' rpk-script' : ''}${isLive(r) ? '' : ' rpk-past'}" title="${esc(isLive(r) ? r.src : t`${r.src} (not in use now: turned off, edited or removed)`)}" data-i="${i}">
           ${td('rank', ranks.get(r))}${td('name', esc(r.name) + warnings(r, true).join(''))}
           ${td('runs', r.calls)}${td('total', fmtMs(r.totalMs))}${td('avg', fmtMs(avgMs(r)))}${td('max', fmtMs(r.maxMs))}
           ${td('repl', fmtMs(r.replMs))}${td('matched', r.matched)}${td('changed', r.changed)}
           ${td('skips', r.skipped)}${td('hits', r.hits)}${td('lit', lit ? esc(lit) : dim(t`none`), 'rpk-lit', litTitle(r, lit))}
           ${td('act', actions, 'rpk-act')}
         </tr>`;
-    }).join('') || `<tr><td colspan="13" class="rpk-dim rpk-empty">${nameFilter && s.rows.length ? t`No script name contains "${esc(nameFilter)}".` : t`No runs measured yet. Render a message or reopen the chat.`}</td></tr>`);
+    }).join('') || `<tr><td colspan="13" class="rpk-dim rpk-empty">${nameFilter && s.rows.length ? t`No script name contains "${esc(nameFilter)}".` : settings.profiler ? t`No runs measured yet. Render a message or reopen the chat.` : t`① is off: runs are neither counted nor timed.`}</td></tr>`);
 }
 
 // A pointer down on the table holds its redraws: a refresh between the press and the click would put another script's
@@ -3682,24 +3780,33 @@ function releaseTable() {
 
 /**
  * Turns a script off through the engine, or opens it in the editor; whether it was found. Opening has no API, so the
- * Regex drawer's rows are used (id = the script's, .edit_existing_regex), as is their .regex-toggle-on switch without
- * saveScriptsByType.
+ * Regex drawer's row is used (id = the script's, .edit_existing_regex).
  */
 async function scriptAction(r, off) {
-    if (!off || !await saveScript(r.ids, { disabled: true })) {
-        const rows = r.ids.map(id => document.getElementById(id));
-        if (!rows[0]) {
-            toastr.warning(t`"${r.name}" is not in the Regex extension's list.`);
-            return false;
-        }
-        if (!off) {
-            rows[0].querySelector('.edit_existing_regex')?.click();
-            return true;
-        }
-        rows.forEach(row => row?.querySelector('.regex-toggle-on')?.click());
+    const edit = off ? null : document.getElementById(r.ids[0])?.querySelector('.edit_existing_regex');
+    if (off ? !await saveScript(r.ids, { disabled: true }) : !edit) {
+        toastr.warning(t`"${r.name}" is not in the Regex extension's list.`);
+        return false;
     }
-    toastr.info(t`Turned off: ${r.name}`);
+    if (off) toastr.info(t`Turned off: ${r.name}`);
+    else edit.click();
     return true;
+}
+
+/**
+ * Draws parts of the panel without taking the keyboard's place from it: when the focus was on a column title or on a
+ * control of a row, the same one has it afterwards.
+ */
+function keepFocus(draw) {
+    const el = document.activeElement;
+    const box = [ui.thead, ui.tbody, ui.lintList].find(b => b.contains(el));
+    const holder = box && el.closest('th, tr, li');
+    const row = (i) => (box === ui.lintList ? ui.lint[i]?.text : ui.rows[i]);
+    const which = holder && { col: holder.dataset.col, row: row(holder.dataset.i), control: el === holder ? null : el.classList[0] };
+    draw();
+    if (!which || el.isConnected) return;
+    const same = [...box.querySelectorAll('th, tr, li')].find(h => (which.col ? h.dataset.col === which.col : which.row !== undefined && row(h.dataset.i) === which.row));
+    (which.control ? same?.querySelector('.' + which.control) : same)?.focus();
 }
 
 function bindUi() {
@@ -3738,17 +3845,21 @@ function bindUi() {
         const on = !!settings[key];
         if ((key === 'memo' && !on) || key === 'memoHashKeys') clearMemo(); // entries keyed the other way are useless
         if (key === 'htmlMemo' && !on) htmlMemo.clear();
-        if (key === 'breaker' && !on) for (const s of stats.values()) if (s.tripped) untrip(s); // off: nothing stays skipped
+        if (key === 'breaker' && !on) { // off: nothing stays skipped
+            const tripped = [...stats.values()].filter(s => s.tripped);
+            tripped.forEach(untrip);
+            if (tripped.length) printChat();
+        }
         if (key === 'frameStats' && !on) resetFeel(); // off: the figures leave the summary
         if (key === 'listBadges') updateListBadges(); // off: the chips leave at once, not at the list's next rebuild
         if (key === 'memoMaxEntries' || key === 'memoMaxMB') trimMemo();
         if (key === 'htmlMemoMaxEntries' || key === 'htmlMemoMaxMB') htmlMemo.trim(settings.htmlMemoMaxEntries, settings.htmlMemoMaxMB * MB);
-        if (key === 'persistDbMaxMB' && persistAvailable && !persistFlushTimer) persistFlushTimer = setTimeout(flushPersisted, 0); // evicts beyond the new limit
+        if (key === 'persist') loadPersisted();
+        if (key === 'persistDbMaxMB' && hooksAvailable && !persistFlushTimer) persistFlushTimer = setTimeout(flushPersisted, 0); // evicts beyond the new limit
     };
-    const missing = { hooks: !persistAvailable, markdown: !htmlStageAvailable }; // what this SillyTavern lacks
     for (const key of SWITCHES) {
         const el = find('#' + controlId(key));
-        if (missing[SETTINGS[key].needs]) el.disabled = true;
+        if (SETTINGS[key].hooks && !hooksAvailable) el.disabled = true;
         el.addEventListener('change', () => {
             settings[key] = el.checked;
             saveSettingsDebounced();
@@ -3795,7 +3906,7 @@ function bindUi() {
         renderPanel();
         toastr.info(t`Settings restored to their defaults.`);
     }));
-    find('#rpk_refresh').addEventListener('click', () => { markDirty(); renderPanel(); });
+    find('#rpk_refresh').addEventListener('click', renderPanel);
     find('#rpk_reset').addEventListener('click', () => { resetStats(); renderPanel(); toastr.info(t`Stats reset.`); });
     for (const [id, build] of [['rpk_copy', buildReportText], ['rpk_copy_json', () => JSON.stringify(buildReportData(), null, 2)], ['rpk_copy_csv', buildReportCsv]]) {
         find('#' + id).addEventListener('click', () => copyText(build, t`Report copied to the clipboard.`));
@@ -3869,15 +3980,20 @@ function bindUi() {
     });
     ui.tbody.addEventListener('pointerdown', holdTable);
     for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, releaseTable, true);
-    ui.lintList.addEventListener('click', async (e) => {
-        const row = ui.lint[e.target.closest('li[data-i]')?.dataset.i];
-        if (!row) return;
+    ui.lintList.addEventListener('click', (e) => {
+        const shown = ui.lint[e.target.closest('li[data-i]')?.dataset.i];
+        if (!shown) return;
+        // the script may have been edited since the list was drawn: the finding as it is now, if it still is one
+        const row = lintRows().find(x => x.rule === shown.rule && x.info.find === shown.info.find && x.info.ids.join() === shown.info.ids.join());
+        if (!row) {
+            renderPanel();
+            return;
+        }
         if (e.target.closest('.rpk-fix')) {
             once('fix', async () => {
                 const ok = await confirmPopup(`<p>${esc(t`Change the pattern of "${row.info.name}"?`)}</p><pre class="rpk-report">${esc(String(row.info.find ?? ''))}</pre><p>→</p><pre class="rpk-report">${esc(row.fix.patch.findRegex)}</pre>`);
                 if (!ok) return;
                 if (await saveScript(row.info.ids, row.fix.patch)) toastr.success(t`Saved: ${row.info.name}`);
-                else toastr.warning(t`This SillyTavern cannot save scripts from here: edit it in the Regex extension.`);
                 renderPanel();
             });
         } else if (e.target.closest('.rpk-edit')) {
@@ -3895,6 +4011,7 @@ function bindUi() {
             panelDirty = chipsDirty = true;
         }
         if (document.hidden) return; // a background tab: drawn when it comes back
+        if (isShown(content) && ensureInfo() !== drawnInfo) panelDirty = true; // a script was switched or edited, with nothing run since
         renderHeadStatus(); // shown with the panel collapsed too
         refreshChips();
         if (panelDirty && isShown(content)) {
@@ -3921,7 +4038,7 @@ const noHover = () => !!globalThis.matchMedia?.('(hover: none)').matches;
 function jumpToMessage(id, spike) {
     const mes = document.querySelector(`#chat .mes[mesid="${id}"]`) ?? document.querySelector(`.mes[mesid="${id}"]`);
     if (!mes) {
-        toastr.info(t`Message #${id} is not on screen: it was not loaded ("# Messages to Load") or has been deleted.`);
+        toastr.info(t`Message #${id} is not on screen: it was not loaded ("# Msg. to Load") or has been deleted.`);
         return;
     }
     mes.scrollIntoView({ block: 'center' });
@@ -3982,7 +4099,6 @@ function copyBySelection(value) {
 
 function registerSlash() {
     const { SlashCommandParser, SlashCommand, SlashCommandArgument, ARGUMENT_TYPE, callGenericPopup, POPUP_TYPE } = ctx();
-    if (!SlashCommandParser?.addCommandObject || !SlashCommand?.fromProps) return;
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'regexperf',
         callback: async (_named, unnamed) => {
@@ -4002,18 +4118,18 @@ function registerSlash() {
                 return isResult(m) ? measureText(m) : measureNote(m);
             }
             const text = buildReportText();
-            if (arg !== 'text' && typeof callGenericPopup === 'function') {
-                await callGenericPopup(`<pre class="rpk-report">${esc(text)}</pre>`, POPUP_TYPE?.TEXT ?? 1, '', { wide: true, large: true, allowVerticalScrolling: true });
+            if (arg !== 'text') {
+                await callGenericPopup(`<pre class="rpk-report">${esc(text)}</pre>`, POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true });
             }
             return text;
         },
-        unnamedArgumentList: SlashCommandArgument ? [
+        unnamedArgumentList: [
             SlashCommandArgument.fromProps({
                 description: 'reset | text | json | csv | measure | off <script name>',
-                typeList: [ARGUMENT_TYPE?.STRING ?? 'string'],
+                typeList: [ARGUMENT_TYPE.STRING],
                 isRequired: false,
             }),
-        ] : [],
+        ],
         helpString: t`<div>Shows the Regex Perf Kit report in a popup. <code>/regexperf reset</code> resets the stats, <code>/regexperf text</code> returns it as text, <code>/regexperf json</code> and <code>/regexperf csv</code> as data, <code>/regexperf measure</code> re-renders this chat with the features off and on, <code>/regexperf off &lt;script name&gt;</code> turns a script off.</div>`,
     }));
 }
@@ -4029,7 +4145,7 @@ patchProvider();
 // period, and one that gets underway later (a slow server) starts again when the mark appears.
 const START_GRACE_MS = 3000;
 function underway() {
-    return globalThis.document?.body?.dataset.generating === 'true' || !!liveStream();
+    return document.body.dataset.generating === 'true' || !!liveStream();
 }
 let startSeq = 0;
 function startGeneration() {
@@ -4046,9 +4162,9 @@ function endGeneration() {
     for (const w of wrapped.values()) w._meta?.inc.clear(); // ④ holds the streamed text
     rerenderSkipped();
 }
-eventSource.on(START_EVENT, (_type, _params, dryRun) => { if (!dryRun) startGeneration(); });
+eventSource.on(event_types.GENERATION_AFTER_COMMANDS, (_type, _params, dryRun) => { if (!dryRun) startGeneration(); });
 for (const event of [event_types.GENERATION_ENDED, event_types.GENERATION_STOPPED]) eventSource.on(event, endGeneration);
-if (typeof MutationObserver === 'function' && globalThis.document?.body) {
+if (globalThis.document) { // not in the tests' Node
     new MutationObserver(() => { if (!generating && underway()) startGeneration(); })
         .observe(document.body, { attributes: true, attributeFilter: ['data-generating'] });
 }
@@ -4062,17 +4178,14 @@ function rerenderSkipped() {
     setTimeout(() => {
         if (streamSkippedMsg !== id) return; // its final render came after all
         streamSkippedMsg = null;
-        const { chat, updateMessageBlock } = ctx();
-        const update = updateMessageBlock ?? st.updateMessageBlock;
-        if (chat?.[id] && typeof update === 'function') {
-            try { update(id, chat[id]); } catch (e) { console.warn('[RegexPerf] ④ could not render the stopped message again', e); }
-        }
+        if (!st.chat[id]) return;
+        try { st.updateMessageBlock(id, st.chat[id]); } catch (e) { console.warn('[RegexPerf] ④ could not render the stopped message again', e); }
     }, 0);
 }
 observeLongTasks();
 let loadHintShown = false; // once per session
 eventSource.on(event_types.CHAT_CHANGED, () => {
-    markDirty();
+    chatChanges++;
     clearStreamCaches();
     const context = ctx();
     loadPersisted(context);
@@ -4085,12 +4198,12 @@ eventSource.on(event_types.CHAT_CHANGED, () => {
     }
     const now = performance.now();
     // the render burst that just ended: timed display passes, else profiled regex calls
-    const [burstEnd, burstFrom] = htmlStageAvailable ? [passLastEnd, passBurstStart] : [lastCall, burstStart];
+    const [burstEnd, burstFrom] = hooksAvailable ? [passLastEnd, passBurstStart] : [lastCall, burstStart];
     const loadMs = now - burstEnd < BURST_GAP_MS ? burstEnd - burstFrom : 0;
     pipe.loadMs = loadMs;
     if (!loadHintShown && loadMs > settings.loadHintMs) {
         loadHintShown = true;
-        toastr.info(t`Rendering this chat took ${(loadMs / 1000).toFixed(1)} s. A lower "# Messages to Load" (User Settings) opens chats faster.`, 'Regex Perf Kit', { timeOut: 15000 });
+        toastr.info(t`Rendering this chat took ${(loadMs / 1000).toFixed(1)} s. A lower "# Msg. to Load" (User Settings) opens chats faster.`, 'Regex Perf Kit', { timeOut: 15000 });
     }
     if (settings.autoMeasure && !liveStream()) {
         setTimeout(async () => { // once the page has settled
@@ -4105,22 +4218,16 @@ const flushNow = () => { if (persistPending.size) flushPersisted(); };
 globalThis.addEventListener?.('pagehide', flushNow);
 globalThis.document?.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') flushNow(); });
 // ⑤: a chat or a character SillyTavern deletes takes its stored results along (not awaited by the event)
-if (event_types.CHAT_DELETED) eventSource.on(event_types.CHAT_DELETED, (name) => { if (name) forgetChats(chatNamed('c:', name)); });
-if (event_types.GROUP_CHAT_DELETED) eventSource.on(event_types.GROUP_CHAT_DELETED, (id) => { if (id) forgetChats(chatNamed('g:', id)); });
-if (event_types.CHARACTER_DELETED) {
-    eventSource.on(event_types.CHARACTER_DELETED, (data) => {
-        const avatar = data?.character?.avatar;
-        if (avatar) forgetChats((key) => key.startsWith(`c:${avatar}:`));
-    });
-}
-eventSource.on(event_types.SETTINGS_UPDATED, markDirty);
-if (event_types.PRESET_CHANGED) eventSource.on(event_types.PRESET_CHANGED, markDirty);
+eventSource.on(event_types.CHAT_DELETED, (name) => { if (name) forgetChats(chatNamed('c:', name)); });
+eventSource.on(event_types.GROUP_CHAT_DELETED, (id) => { if (id) forgetChats(chatNamed('g:', id)); });
+eventSource.on(event_types.CHARACTER_DELETED, (data) => {
+    const avatar = data?.character?.avatar;
+    if (avatar) forgetChats((key) => key.startsWith(`c:${avatar}:`));
+});
 eventSource.on(event_types.APP_READY, () => {
     try { installPersistHooks(); } catch (e) { console.warn('[RegexPerf] persist hooks failed', e); }
-    if (persistAvailable) {
-        loadPersisted(); // a chat may be open already
-        watchChatClear();
-    }
+    loadPersisted(); // a chat may be open already
+    watchChatClear();
     try {
         const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
         if (container) {
@@ -4131,5 +4238,5 @@ eventSource.on(event_types.APP_READY, () => {
         }
     } catch (e) { console.warn('[RegexPerf] UI init failed', e); }
     try { registerSlash(); } catch (e) { console.warn('[RegexPerf] slash command failed', e); }
-    console.log('[RegexPerf] ready. patched=', patched, 'persistHooks=', persistAvailable);
+    console.log('[RegexPerf] ready. patched=', patched, 'persistHooks=', hooksAvailable);
 });

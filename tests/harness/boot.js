@@ -1,7 +1,8 @@
 // Boots a SillyTavern-like page: real i18n, events, regex engine and message formatter, a getContext() built from
 // the stand-ins, then the extension variant named in ?variant= (none | baseline | st-regex-perf).
 // Options: ?locale=ko-kr (UI language), ?hooks=0 (no MessageFormatter, like older SillyTavern), ?settings=<json>,
-// ?prewrap=1 (another extension has already wrapped RegexProvider.instance.get), ?theme=1 (SillyTavern-like styling and
+// ?prewrap=1 (another extension has already wrapped RegexProvider.instance.get), ?old=1 (a regex engine without a
+// provider to patch, as before 1.15.0), ?theme=1 (SillyTavern-like styling and
 // the extension's stylesheet, for screenshots).
 const params = new URLSearchParams(location.search);
 const variant = params.get('variant') ?? 'none';
@@ -48,6 +49,7 @@ globalThis.SillyTavern = {
             extensionSettings: extension_settings,
             saveSettingsDebounced: st.saveSettingsDebounced,
             saveChat: st.saveChatConditional,
+            reloadCurrentChat: st.reloadCurrentChat,
             substituteParams: st.substituteParams,
             substituteParamsExtended: st.substituteParamsExtended,
             messageFormatting: st.messageFormatting,
@@ -72,6 +74,7 @@ if (params.get('settings')) extension_settings.regex_perf_kit = JSON.parse(param
 const warnings = [];
 const origWarn = console.warn;
 console.warn = (...args) => { warnings.push(args.map(String).join(' ')); origWarn(...args); };
+if (params.get('old') === '1') engine.RegexProvider.instance = undefined;
 if (params.get('prewrap') === '1') { // another extension's wrapper, loaded first
     const inst = engine.RegexProvider.instance;
     const prev = inst.get.bind(inst);

@@ -7,6 +7,7 @@ export const CASES = [
     ['</status>', '', ['</status>']],
     ['<status>([\\s\\S]*?)<\\/status>', 'g', ['</status>']],
     ['ab+c', '', ['ab']],
+    ['\\101BC', '', ['BC']], ['a\\8b', '', ['a8b']], ['a\\c1', '', ['a\\c1']], ['\\kab', '', ['kab']], ['(?<n>x)\\k<n>ab', '', ['ab']], ['(a)\\2b', '', ['a']], // escapes as the engine reads them
     ['ab?c', '', ['a']],
     ['a*', '', null],
     ['', '', null],
@@ -94,6 +95,7 @@ export const REASONS = [
 
 /** [pattern, flags, expected minimum match length in UTF-16 units] */
 export const MINLEN = [
+    ['\\uD83D\\uDE00?', 'u', 0], // the mark makes the whole code point optional
     ['\\d{5}', '', 5],
     ['<status>([\\s\\S]*?)<\\/status>', 'g', 17],
     ['ab?c', '', 2],
@@ -158,6 +160,9 @@ export const REDOS = [
     ['\\bOOC:\\s*(.*)$', 'gim', null], ['(?<who>\\w+) waves', 'g', null], ['<br\\s*\\/?>', 'gi', null], ['\\p{L}+-\\d+', 'u', null],
     ['x[\\s\\S]*?\\d{3}', 'g', null], ['(a+){1,5}', '', null], ['(?:ab)+', '', null], ['[\\s\\S]*', '', null], ['.*', '', null], ['(.+?)\\n', '', null],
     ['("|\')(.*?)\\1', '', null], ['\\[(.*?)\\]', 'g', null], ['(?:<summary>)([\\s\\S]*?)(?:<\\/summary>)', 'g', null], ['(?=a+)+b', '', null],
+    // a round cannot end anywhere but at its delimiter: linear, or quadratic over the starting points at most
+    ['(?:.*\\n)+END', 'g', null], ['(?:- .*\\n)+END', 'g', null], ['(?:[^\\S\\n]*\\n){3,}', 'g', null], ['(?:<br\\s*\\/?>\\s*)+$', 'gi', null], ['(?:<[^>]+>\\s*)+$', 'g', null],
+    ['(?:\\w+\\s)+END', 'g', null], ['(?:"[^"]*"\\s*)+$', 'g', null], ['(?:\\w+,\\s*)+\\w+!', 'g', 'poly'],
 ];
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);

@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.6.2 — 2026-12-16
+
+Why this release: a second full review, run against SillyTavern's own engine and its real markdown converter. It found a few more places where the result differed from SillyTavern's, costs that a long reply left behind, and advice in the panel that contradicted its own figures.
+
+### Results
+
+- `/regex` with a card's script that is not allowed, whose pattern a global script has too: each could get the other's replacement, in the chat as well. Scripts that are not allowed are part of the script info now.
+- `{{persona}}` is the persona description with its own macros evaluated: with a `{{random}}` or `{{time}}` in it, ③, ⑤, ⑥ and ⑨ kept the first value.
+- Switching SillyTavern's macro engine while the page is open left results of the other engine on screen (they differ on `\{`).
+- ④ ran a display script that shares its pattern with a prompt script in every update, and with the compromise formatted the finished lines twice. A reply that ended in an error under the compromise kept its last lines raw.
+- ④ paragraph cache: a plain line after a list item, a quote or a table belongs to it, a fence closes on its own marker only and not on the line after it opened, and a closing tag that is not the innermost one's ends all splitting. 36 of 2,500 random documents differed from showdown's whole conversion while streaming; none of 22,500 does now.
+- ② could skip a run that would have matched where a pattern with the u flag makes an emoji written as two escapes optional (`\uD83D\uDE00?`). Octal, `\c` and `\k` escapes are read as the regex engine reads them.
+
+### Speed
+
+- While a reply streamed, the scripts that change the chat itself (neither "Alter Chat Display" nor "Alter Outgoing Prompt") left a result in ③ for every update. A long reply filled all 3,000 places, and the next prompt ran every script on every message again. Only the last state is kept.
+- The Matched column ran the pattern a second time when nothing had changed.
+- The scripts are compared with SillyTavern's lists once per burst of runs, and read again only when one differs, not at every saved setting and opened chat.
+- ⑤ off reads and keeps nothing, and without the MessageFormatter hooks its database is not created. A text stored while ⑨ was off is replaced by its HTML once ⑨ is on.
+
+### Panel
+
+- Turning a script off, a lint fix and ⑧'s Undo print the chat again when the script shows in it, as SillyTavern's own switch does: the messages kept their old look until something else printed them.
+- The advice (slowest, never matched, order conflicts) and the off button are for scripts in use; the row of one turned off, edited or removed is dimmed. A script whose matches all came from stored results was called "never matched", and swapping two scripts did not clear their conflict. A script that formats a block before another one cleans up its tags is no conflict.
+- "Measure on this chat" counted as long runs for ⑧ and could turn a script off. It keeps nothing when the same chat is printed again or grows meanwhile. Its verdict said "the regex stage is not the cost" of a chat that was 97% regex, and "costs nothing" of a run that got slower.
+- The time a chat took to open included what was rendered just before (2.7 s for 0.1 s after a streamed reply), and the hint about "# Msg. to Load" could follow from it.
+- ⑤'s usage counted the rows of a chat twice when the open chat was deleted, and could delete other chats' rows for it.
+- The time saved counts the runs that ⑨ and ⑤ saved, and ⑤'s renders no longer show as ⑨'s.
+- "Reset stats" let a script ⑧ had turned off run again without saying so. It stays off, and has its row with ① off too. Undo and Open script in the toast look like controls and can be reached with Tab.
+- ⚡ names its message in the chat the spike happened in only; in another chat it jumped to the message with the same number.
+- The lint no longer offers one fix for scripts that write the same pattern differently, takes a pattern for a JSON copy only when every backslash in it is doubled, and does not write over an edit made after the list was drawn. Patterns such as `(?:.*\n)+` are no longer called exponential.
+- `/regexperf off` with the name of a script that is off already says so, instead of turning off the next one whose name contains it.
+- The keyboard's place in the table survives its redraws, the panel follows a script switched off elsewhere, the table's sticky title stays readable on see-through themes, and in a narrow list the cost chip is cut before the script's name (its tooltip has the whole text).
+- The Korean texts are rewritten in one style, with SillyTavern's own Korean names for its settings.
+
+### Code
+
+- One pattern parser, walked by the literal extractor, the backtracking analyzer and the line-local check, in place of two parsers and a scan of the source. One flag for the hooks (all their stages came in 1.19.0). Gone: fallbacks for SillyTavern versions before 1.15.0, on which the extension only shows its warning, and the script info's own change events.
+
+### Tests
+
+- 26 cases (173): 25 that fail on 0.6.1, and one that loads the extension on a regex engine it cannot patch. More escapes and repeats in the pattern tables. The stand-in macro engine evaluates the macros in a persona description and can be the older one.
+
 ## 0.6.1 — 2026-12-15
 
 Why this release: a full review of the code against SillyTavern's current sources. It found edits that did not show, results that differed from SillyTavern's own, and a few panel actions that did the wrong thing. The results ⑤ saved before are computed again once, as their key changed.

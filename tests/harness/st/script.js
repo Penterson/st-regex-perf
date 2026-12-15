@@ -27,7 +27,7 @@ const systemUserName = 'SillyTavern System';
 export let mesForShowdownParse; // written by the spliced code
 
 // ---- The rest of the display pipeline, as stand-ins ----
-export const counters = { saveSettings: 0, saveChat: 0, makeHtml: 0, sanitize: 0, converterChars: 0, sanitizeChars: 0, updateMessageBlock: 0 };
+export const counters = { saveSettings: 0, saveChat: 0, makeHtml: 0, sanitize: 0, converterChars: 0, sanitizeChars: 0, updateMessageBlock: 0, reloadChat: 0 };
 /**
  * The markdown converter: the identity by default (so tests can assert on the text), or, with setConverter('para'),
  * a small paragraph/bold converter whose cost grows with the input, for the benchmarks; 'numbered' is 'para' with each
@@ -66,6 +66,8 @@ export function updateMessageBlock(messageId, message) {
     // eslint-disable-next-line no-undef -- spliced in by tests/server.mjs at the marker below
     return messageFormatting(message?.extra?.display_text ?? message.mes, message.name, message.is_system, message.is_user, messageId);
 }
+/** Prints the open chat again; counted for the tests. */
+export async function reloadCurrentChat() { counters.reloadChat++; }
 /** DOMPurify stand-in: the same object SillyTavern.libs.DOMPurify points at, so the extension can wrap sanitize(). */
 export const DOMPurify = {
     sanitize(s, config) {
@@ -106,7 +108,8 @@ const LEGACY = { user: 'user', bot: 'char', char: 'char', group: 'char', charifn
  * A small macro engine with the properties that matter here: names come from the current state, legacy <USER>
  * markers are honored, {{random::a::b}} gives a different value on every evaluation, unknown macros stay as-is
  * and postProcessFn sees each substituted value (substitute_find_regex.ESCAPED relies on that). As the engine SillyTavern
- * uses by default (experimental_macro_engine), it unescapes braces in whatever it is given, macros or not: \{ becomes {.
+ * uses unless power_user.experimental_macro_engine is false, it unescapes braces in whatever it is given, macros or
+ * not: \{ becomes {.
  * Accepts both call forms SillyTavern uses: (content, options) and the legacy (content, name1, name2).
  */
 export function substituteParams(content, options = {}) {
@@ -114,9 +117,9 @@ export function substituteParams(content, options = {}) {
     const o = options && typeof options === 'object' ? options : { name1Override: arguments[1], name2Override: arguments[2] };
     // {{group}} is the members' names (the current group's), {{persona}} the persona description, as SillyTavern resolves them
     const groupNames = () => (groups.find(g => g.id === groupId)?.members ?? []).map(a => characters.find(c => c.avatar === a)?.name ?? a).join(', ');
-    const env = { user: o.name1Override ?? name1, char: o.name2Override ?? name2, persona: power_user.persona_description, group: groupNames, ...o.dynamicMacros };
+    const env = { user: o.name1Override ?? name1, char: o.name2Override ?? name2, persona: () => substituteParams(power_user.persona_description), group: groupNames, ...o.dynamicMacros };
     const post = typeof o.postProcessFn === 'function' ? o.postProcessFn : (x) => x;
-    return String(content).replace(/<(USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>|{{([^{}]*)}}/gi, (m, legacy, body) => {
+    const out = String(content).replace(/<(USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>|{{([^{}]*)}}/gi, (m, legacy, body) => {
         if (legacy) return post(String(env[LEGACY[legacy.toLowerCase()]]));
         const [name, ...args] = body.split('::');
         const key = name.trim();
@@ -130,7 +133,8 @@ export function substituteParams(content, options = {}) {
         if (envKey === undefined) return m;
         const value = env[envKey];
         return post(String(typeof value === 'function' ? value() : value));
-    }).replace(/\\([{}])/g, '$1');
+    });
+    return power_user.experimental_macro_engine === false ? out : out.replace(/\\([{}])/g, '$1');
 }
 
 export function substituteParamsExtended(content, additionalMacro = {}, postProcessFn = (x) => x) {

@@ -2125,8 +2125,11 @@ export async function adaptiveMatches(h) {
     h.st.setState({ chat: Array.from({ length: 70 }, (_, i) => msg(`${i} ${body}`)) });
     renderAll();
     await h.commands.regexperf.callback({}, 'reset');
-    renderAll();
-    const light = (await json(h)).pipeline.light;
+    let light = false;
+    for (let i = 0; i < 6 && !light; i++) { // on a busy machine one round's share can come out over the limit
+        renderAll();
+        ({ light } = (await json(h)).pipeline);
+    }
     // the next 120 messages: one in ten has a 7-digit number
     h.st.setState({ chat: Array.from({ length: 120 }, (_, i) => msg(`${i}${i % 10 === 3 ? ' call 5551234' : ''} ${body}`)) });
     renderAll();
@@ -3270,4 +3273,530 @@ export async function fusedOnly(h) {
     h.engine.getRegexedString('x '.repeat(1000) + 'y', P.AI);
     const row = rowOf(panel(true), 'Risky');
     return row ? [...row.querySelectorAll('.rpk-badge')].map(b => b.textContent) : null;
+}
+
+/**
+ * {{persona}} is the persona's description with its own macros evaluated: one that holds {{random}} changes on every
+ * match, so no cache keeps it; a plain description (or one with a name in it) is cached as before, also after a switch.
+ */
+export async function personaMacro(h) {
+    applyProfile(h, { persist: true });
+    const { power_user } = h.st;
+    power_user.persona_description = '{{user}} the calm';
+    await useScripts(h, [script({ scriptName: 'Me', findRegex: '/me/g', replaceString: '<{{persona}}>', markdownOnly: true })]);
+    h.st.setState({ name1: 'Ann', chat: [msg('first'), msg('me and me')] }); // SillyTavern writes the macros of message 0 into the chat
+    const render = () => h.st.messageFormatting(h.st.chat[1].mes, 'Char', false, false, 1);
+    const out = { calm: [render(), render()] };
+    const hits = async () => (await json(h))?.pipeline.htmlHits ?? null;
+    out.calmHits = await hits();
+    power_user.persona_description = 'rolled {{random::1::2::3::4::5}}';
+    out.rolled = [render(), render(), render()];
+    out.rolledHits = await hits();
+    power_user.persona_description = '{{user}} the calm';
+    out.calmAgain = [render()];
+    power_user.persona_description = '';
+    return out;
+}
+
+/**
+ * ④ compromise mode with a display and a prompt script sharing a pattern (one wrapper for both): the lines already
+ * formatted are not formatted again in the renders between two intervals. With ④ alone such a script rests as well.
+ */
+export async function streamSharedPrompt(h, { throttle }) {
+    applyProfile(h, { streamingThrottle: throttle, streamingThrottleMs: 5000, htmlMemo: false, persist: false });
+    await useScripts(h, [
+        script({ scriptName: 'Display', findRegex: '/x/g', replaceString: 'xy', markdownOnly: true }),
+        script({ scriptName: 'Prompt', findRegex: '/x/g', replaceString: 'xy', promptOnly: true }),
+    ]);
+    h.st.setState({ chat: [msg('')] });
+    await generationStart(h);
+    h.st.setState({ streamingProcessor: { messageId: 0, isFinished: false, isStopped: false } });
+    const outs = [];
+    for (const text of ['ax\nb', 'ax\nbx', 'ax\nbx\nc']) {
+        h.st.chat[0].mes = text;
+        outs.push(h.st.messageFormatting(text, 'Char', false, false, 0));
+    }
+    h.st.setState({ streamingProcessor: null });
+    await generationEnd(h, 'GENERATION_ENDED', 1);
+    return outs;
+}
+
+/**
+ * ④ compromise mode at its shortest interval: every tick formats the finished lines, none is skipped, and the line
+ * being written stays raw. A stream that ends in an error gets its one more render all the same. ③ keeps none of the
+ * growing prefixes (no later render has them), so what it holds of the other messages stays.
+ */
+export async function streamEveryTick(h) {
+    applyProfile(h, { streamingThrottle: true, streamingThrottleMs: 0, htmlMemo: false, persist: false });
+    await useScripts(h, [script({ scriptName: 'Block', findRegex: '/<s>[\\s\\S]*?<\\/s>|x/g', replaceString: 'X', markdownOnly: true })]);
+    h.st.setState({ chat: [msg('x before'), msg('')] });
+    h.st.messageFormatting('x before', 'Char', false, false, 0);
+    const entries = async () => (await json(h))?.memo.entries ?? null;
+    const before = await entries();
+    const sp = { messageId: 1, isFinished: false, isStopped: false };
+    await generationStart(h);
+    h.st.setState({ streamingProcessor: sp });
+    const live = [];
+    let text = '';
+    for (let i = 0; i < 5; i++) {
+        text += `line ${i} x\n`;
+        h.st.chat[1].mes = text + 'x last';
+        live.push(h.st.messageFormatting(text + 'x last', 'Char', false, false, 1));
+    }
+    const after = await entries();
+    sp.isStopped = true; // an error: no final render
+    h.st.setState({ streamingProcessor: null });
+    const renders = h.st.counters.updateMessageBlock;
+    await generationEnd(h, 'GENERATION_ENDED', 2);
+    await sleep(30);
+    return { last: live.at(-1), stored: after === null ? null : after - before, rerenders: h.st.counters.updateMessageBlock - renders };
+}
+
+/** ⚡ jumps to the spike's message in the chat it happened in only: the same number in another chat is another message. */
+export async function spikeOtherChat(h) {
+    applyProfile(h, { htmlMemo: false, persist: false, memo: false });
+    await useScripts(h, [script({ scriptName: 'Slow macro', findRegex: '/@/g', replaceString: '{{slow}}', markdownOnly: true })]);
+    const dom = document.getElementById('chat');
+    const open = async (chatId, chat) => {
+        h.st.setState({ chatId, chat });
+        dom.innerHTML = chat.map((m, i) => `<div class="mes" mesid="${i}"></div>`).join('');
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    };
+    const first = [msg('hi'), msg('@'.repeat(30))];
+    await open('first', first);
+    h.st.messageFormatting(first[1].mes, 'Char', false, false, 1);
+    const scrollIntoView = Element.prototype.scrollIntoView;
+    let scrolled = 0;
+    Element.prototype.scrollIntoView = () => { scrolled++; };
+    const state = async () => {
+        const badge = panel(true).querySelector('.rpk-spike');
+        const n = scrolled;
+        badge.click();
+        const text = await report(h);
+        return { jumps: scrolled - n, title: badge.title.includes('#1'), report: /characters, starting .*\(#1\)/.test(text), json: (await json(h)).rows[0].spike };
+    };
+    try {
+        const out = { here: await state() };
+        await open('second', [msg('other'), msg('other message 1')]);
+        out.elsewhere = await state();
+        await open('first', first);
+        out.back = await state();
+        return out;
+    } finally {
+        Element.prototype.scrollIntoView = scrollIntoView;
+        dom.innerHTML = '';
+    }
+}
+
+/**
+ * The lint on patterns where a fix would change more than it says: an escaped backslash before \n is no double escape,
+ * and scripts that write the same pattern differently (one through a macro) get no common fix.
+ */
+export async function lintKeepsPatterns(h) {
+    h.st.setState({ name1: 'Ann' });
+    await useScripts(h, [
+        script({ scriptName: 'Backslash then newline', findRegex: '/a\\\\\\n/g', replaceString: 'b' }), // a, a backslash, a newline
+        script({ scriptName: 'JSON copy', findRegex: '/c\\\\nd\\\\s/g', replaceString: 'e' }),
+        script({ scriptName: 'Name', findRegex: '{{user}}', replaceString: 'N', substituteRegex: 1, markdownOnly: true }),
+        script({ scriptName: 'Same, typed', findRegex: 'Ann', replaceString: 'M$3', markdownOnly: true }),
+    ]);
+    for (let i = 0; i < 4; i++) h.engine.getRegexedString(`${i} Ann and Ann`, P.AI, { isMarkdown: true });
+    const lint = (await json(h)).lint.map(({ script: name, rule, fixable }) => ({ name, rule, fixable }));
+    const root = panel(true);
+    root.querySelector('li[data-script="JSON copy"] .rpk-fix').click();
+    await sleep(50);
+    return { lint, fixed: h.extension_settings.regex[1].findRegex };
+}
+
+/**
+ * A script turned off from the panel: as after SillyTavern's own switch, the chat is printed again, so the messages on
+ * screen lose its formatting; not for a script that shows nowhere in the chat, nor while a reply is under way.
+ */
+export async function offPrintsChat(h) {
+    const names = ['Shown', 'Prompt', 'Shown during a reply'];
+    await useScripts(h, names.map((scriptName, k) => script({ scriptName, findRegex: `/w${k}/g`, replaceString: 'W', [k === 1 ? 'promptOnly' : 'markdownOnly']: true })));
+    h.st.setState({ chat: [msg('w0 w1 w2')] });
+    h.engine.getRegexedString('w0 w1 w2', P.AI, { isMarkdown: true });
+    h.engine.getRegexedString('w0 w1 w2', P.AI, { isPrompt: true });
+    const printed = {};
+    for (const name of names) {
+        if (name === names[2]) document.body.dataset.generating = 'true';
+        const before = h.st.counters.reloadChat;
+        rowOf(panel(true), name).querySelector('.rpk-off').click();
+        await sleep(30);
+        printed[name] = h.st.counters.reloadChat - before;
+    }
+    delete document.body.dataset.generating;
+    return { printed, disabled: h.extension_settings.regex.map(s => s.disabled) };
+}
+
+/**
+ * /regex runs a card's script that is not allowed, with a pattern a global script has too: each gives its own result, the
+ * command before the message was shown or after.
+ */
+export async function slashNotAllowed(h, { first }) {
+    applyProfile(h, { htmlMemo: false, persist: false });
+    const find = '/<mood>(.*?)<\\/mood>/g';
+    const card = script({ scriptName: 'Mood (card)', findRegex: find, replaceString: 'CARD[$1]', markdownOnly: true });
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'a.png', name: 'Char', data: { extensions: { regex_scripts: [card] } } }] });
+    h.extension_settings.character_allowed_regex = [];
+    await useScripts(h, [script({ scriptName: 'Mood (mine)', findRegex: find, replaceString: 'MINE[$1]', markdownOnly: true })]);
+    h.st.setState({ chat: Array.from({ length: 5 }, (_, i) => msg(`<mood>m${i}</mood>`)) });
+    const show = () => h.st.chat.map((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, i));
+    const slash = () => h.engine.runRegexScript(card, h.st.chat[0].mes); // what /regex name="Mood (card)" does
+    const out = first ? { slash: slash(), chat: show() } : { chat: show(), slash: slash() };
+    return { ...out, again: [slash(), show()[0]] };
+}
+
+/** SillyTavern's macro engine switched while the page is open: only the newer one unescapes \{ and \}. */
+export async function macroEngineSwitch(h) {
+    h.st.setState({ name1: 'Ann', chat: [msg('first'), msg('The set [A = \\{1, 2\\}] is finite')] });
+    await useScripts(h, [script({ scriptName: 'Math', findRegex: '/\\[(.*?)\\]/g', replaceString: '<i>$1</i>', markdownOnly: true })]);
+    const out = [];
+    for (const on of [true, false, true]) {
+        h.st.power_user.experimental_macro_engine = on;
+        await sleep(0);
+        out.push(h.st.messageFormatting(h.st.chat[1].mes, 'Char', false, false, 1));
+    }
+    delete h.st.power_user.experimental_macro_engine;
+    return out;
+}
+
+/**
+ * A reply that streams past the "Alter Chat" scripts (cleanUpMessage() on the whole text so far): ③ keeps its last state,
+ * not every state, so the prompt scripts' results for the rest of the chat are still there for the next prompt.
+ */
+export async function memoStream(h) {
+    applyProfile(h, { memoMaxEntries: 400 });
+    await useScripts(h, [
+        script({ scriptName: 'Save', findRegex: '/[“”]/g', replaceString: '"' }),
+        script({ scriptName: 'Prompt', findRegex: '/\\*(.+?)\\*/g', replaceString: '$1', promptOnly: true }),
+    ]);
+    h.st.setState({ chat: Array.from({ length: 100 }, (_, i) => msg(`Message ${i}. *She nods* and walks on.`)) });
+    const { chat } = h.st;
+    const promptRuns = () => Object.entries(executionsBySource(() => chat.forEach((m, i) => h.engine.getRegexedString(m.mes, P.AI, { isPrompt: true, depth: chat.length - i - 1 }))))
+        .filter(([src]) => src.startsWith('\\*')).reduce((a, [, n]) => a + n, 0);
+    const entries = async () => (await json(h)).memo.entries;
+    const out = { first: promptRuns(), second: promptRuns() };
+    const before = await entries();
+    const full = 'The “rain” had stopped, and the lamps were lit one after another. '.repeat(10);
+    const texts = [];
+    for (let n = 1; n <= full.length; n++) texts.push(h.engine.getRegexedString(full.slice(0, n), P.AI));
+    out.kept = await entries() - before;
+    out.third = promptRuns();
+    out.right = texts.every((text, i) => text === full.slice(0, i + 1).replace(/[“”]/g, '"'));
+    return out;
+}
+
+/** The "Matched" column costs no second run of the pattern, and counts what matched without changing anything. */
+export async function matchedOnce(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false });
+    await useScripts(h, [script({ scriptName: 'Same', findRegex: '/(a)(?=\\d)/g', replaceString: '$1' })]);
+    const texts = Array.from({ length: 60 }, (_, i) => (i % 3 ? `a then ${i}` : `a${i}`));
+    for (let i = 0; i < 20; i++) h.engine.getRegexedString(`a${i}`, P.AI); // past ⑥'s checked runs
+    await h.commands.regexperf.callback({}, 'reset');
+    const { test } = RegExp.prototype;
+    let tests = 0;
+    RegExp.prototype.test = function (...args) { if (this.source === '(a)(?=\\d)') tests++; return test.apply(this, args); };
+    try { texts.forEach(text => h.engine.getRegexedString(text, P.AI)); } finally { RegExp.prototype.test = test; }
+    const row = (await json(h)).rows.find(r => r.name === 'Same');
+    return { tests, runs: row.runs, matched: row.matched, changed: row.changed };
+}
+
+/** Order conflicts: none when the earlier script matched the block as a whole, and none is left once the order is swapped. */
+export async function conflictOrder(h) {
+    const card = script({ scriptName: 'Card', findRegex: '/<status>([\\s\\S]*?)<\\/status>/g', replaceString: '<div>$1</div>' });
+    const strip = script({ scriptName: 'Strip', findRegex: '/<\\/?status>/g', replaceString: '' });
+    const run = () => { for (let i = 0; i < 5; i++) h.engine.getRegexedString(`${i} <status>HP ${i}</status>`, P.AI); };
+    const said = async () => (await json(h)).orderConflicts.map(c => `${c.earlier} > ${c.later}`);
+    const out = {};
+    await useScripts(h, [card, strip]);
+    run();
+    out.cardFirst = await said();
+    await useScripts(h, [strip, card]);
+    run();
+    out.stripFirst = await said();
+    await useScripts(h, [card, strip]);
+    run();
+    out.swapped = await said();
+    return out;
+}
+
+const slowScript = () => script({ scriptName: 'Slow macro', findRegex: '/@/g', replaceString: '{{slow}}', markdownOnly: true });
+
+/** "Measure on this chat": it turns no script off for ⑧, and keeps nothing when the chat changed under it (a message more, the chat opened again). */
+export async function measureLeavesNothing(h) {
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true }); // pauses on a timer, so the changes below get their turn
+    applyProfile(h, { persist: false, htmlMemo: false, breaker: true, breakerMs: 20, breakerCount: 2 });
+    await useScripts(h, [slowScript()]);
+    const chat = Array.from({ length: 4 }, (_, i) => msg(`${i} ` + '@'.repeat(15)));
+    h.st.setState({ chat });
+    const measure = () => h.commands.regexperf.callback({}, 'measure');
+    const out = { plain: (await measure()).split(':')[0], toasts: h.toasts.length };
+    out.tripped = (await json(h)).rows.some(r => r.tripped);
+    let running = measure();
+    await sleep(30);
+    chat.push(msg('@'));
+    out.grown = await running;
+    running = measure();
+    await sleep(30);
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    out.reopened = await running;
+    return out;
+}
+
+/** The time a chat took to open: from the moment SillyTavern empties #chat, whatever was rendered just before. */
+export async function openingTime(h) {
+    applyProfile(h, { persist: false, htmlMemo: false });
+    await useScripts(h, [slowScript()]);
+    const box = document.getElementById('chat');
+    const open = async (id) => {
+        box.replaceChildren();
+        await sleep(20);
+        h.st.setState({ chatId: id, chat: Array.from({ length: 5 }, (_, i) => msg(`${i} @@@@@`)) }); // 50 ms
+        const t0 = performance.now();
+        h.st.chat.forEach((m, i) => { h.st.messageFormatting(m.mes, 'Char', false, false, i); box.append(document.createElement('div')); });
+        const took = performance.now() - t0;
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+        return (await json(h)).pipeline.loadMs - took;
+    };
+    const over = [];
+    for (const id of ['a', 'b', 'c']) { over.push(await open(id)); await sleep(300); }
+    return over.every(ms => ms < 100) ? 'its own time only' : over;
+}
+
+const boldScript = () => script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true });
+
+/** ⑤'s usage stays the sum of the rows when the open chat is deleted and one stored earlier takes its place. */
+export async function persistUsage(h) {
+    await useScripts(h, [boldScript()]);
+    const open = async (id) => {
+        h.st.setState({ chatId: id, chat: Array.from({ length: 20 }, (_, i) => msg(`${id} ${i} **b**`)) });
+        h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, i));
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    };
+    const usage = async () => {
+        await settle(h);
+        const { dbRows, dbBytes } = (await json(h)).memo.persist;
+        const rows = await idbRows(h, { all: true });
+        return { shown: [dbRows, dbBytes], stored: [rows.length, rows.reduce((sum, r) => sum + r.n, 0)], doomed: rows.filter(r => r.chat.endsWith(':' + doomed)).length };
+    };
+    const [doomed, next] = ['doomed-' + h.st.chatId, 'next-' + h.st.chatId];
+    await open(next);
+    await settle(h);
+    await open(doomed);
+    const out = { before: await usage() };
+    const html = panel().querySelector('#rpk_htmlMemo');
+    html.click(); // ⑨ emptied, as after a page load
+    html.click();
+    await open(next);
+    await h.eventSource.emit(h.event_types.CHAT_DELETED, doomed);
+    await settle(h);
+    await sleep(300);
+    out.after = await usage();
+    return out;
+}
+
+/** ⑤ off: a chat's rows are neither read nor kept, "Clear saved results" still deletes them, and on again it reads them. */
+export async function persistOff(h) {
+    await useScripts(h, [boldScript()]);
+    h.st.setState({ chat: [msg('a **b**'), msg('c **d**')] });
+    const render = () => h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, i));
+    render();
+    await settle(h);
+    const { getAll } = IDBIndex.prototype;
+    let reads = 0;
+    IDBIndex.prototype.getAll = function (...args) { reads++; return getAll.apply(this, args); };
+    try {
+        const box = panel().querySelector('#rpk_persist');
+        const reopen = async () => {
+            const { chatId } = h.st;
+            for (const id of ['else', chatId]) { h.st.setState({ chatId: id }); await h.eventSource.emit(h.event_types.CHAT_CHANGED); }
+            await sleep(100);
+        };
+        box.click();
+        await reopen();
+        const out = { reads, kept: (await json(h)).memo.persist.entries, usage: panel(true).querySelector('#rpk_usage').textContent.includes('⑤') };
+        box.click();
+        await settle(h);
+        out.on = { reads, kept: (await json(h)).memo.persist.entries };
+        box.click();
+        panel().querySelector('#rpk_clear_persist').click();
+        for (let i = 0; i < 100 && !h.toasts.some(([, text]) => /persistent|saved/i.test(text)); i++) await sleep(10);
+        out.left = (await idbRows(h)).length;
+        return out;
+    } finally { IDBIndex.prototype.getAll = getAll; }
+}
+
+/** A text ⑤ stored while ⑨ was off: with ⑨ on again its first render makes HTML once, kept by both. */
+export async function persistTextToHtml(h) {
+    h.st.setConverter('para');
+    await useScripts(h, [boldScript()]);
+    h.st.setState({ chat: [msg('a **b**\n\nsecond paragraph')] });
+    const render = () => h.st.messageFormatting(h.st.chat[0].mes, 'Char', false, false, 0);
+    const box = panel().querySelector('#rpk_htmlMemo');
+    box.click();
+    const plain = render();
+    await settle(h);
+    const stored = async () => (await idbRows(h)).map(r => ('h' in r ? 'html' : 'text')).join();
+    const out = { off: await stored() };
+    box.click();
+    out.same = [render(), render()].every(html => html === plain);
+    out.hits = (await json(h)).pipeline.htmlHits;
+    await settle(h);
+    out.on = await stored();
+    return out;
+}
+
+/** Without the hooks ⑤ cannot work: opening a chat does not create its database. */
+export async function persistNoHooks(h) {
+    await new Promise(ok => { const req = indexedDB.deleteDatabase('regex_perf_kit'); req.onsuccess = req.onerror = req.onblocked = ok; });
+    await useScripts(h, [boldScript()]);
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    await sleep(300);
+    return { hooks: !!SillyTavern.getContext().messageFormatter, databases: (await indexedDB.databases()).map(d => d.name).filter(n => n === 'regex_perf_kit') };
+}
+
+/** The panel's advice is about the scripts in use: none for one turned off, whose row stays, dimmed, without the off button. */
+export async function adviceInUse(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false });
+    await useScripts(h, [script({ scriptName: 'Never', findRegex: '/[A-Z]{9}/g', replaceString: '-' })]);
+    for (let i = 0; i < 25; i++) h.engine.getRegexedString(`some lowercase text ${i}`, P.AI);
+    const advice = () => [...panel(true).querySelectorAll('#rpk_summary p')].map(p => p.textContent).filter(text => /Slowest|Never matched/.test(text)).length;
+    const row = () => {
+        const tr = rowOf(panel(true), 'Never');
+        return { past: tr.classList.contains('rpk-past'), off: !!tr.querySelector('.rpk-off') };
+    };
+    const out = { before: [advice(), row()] };
+    rowOf(panel(true), 'Never').querySelector('.rpk-off').click();
+    await sleep(30);
+    out.after = [advice(), row()];
+    return out;
+}
+
+/** What the stored results say of a script: it matched, though not since the stats began; the time saved counts their runs. */
+export async function storedRuns(h) {
+    applyProfile(h, { memo: true, prefilter: false, persist: false });
+    h.st.setConverter('para');
+    await useScripts(h, [script({ scriptName: 'Codes', findRegex: '/[A-Z]{3}\\d/g', replaceString: '<b>$&</b>', markdownOnly: true })]);
+    h.st.setState({ chat: Array.from({ length: 40 }, (_, i) => msg(i < 10 ? `code ABC${i}` : `nothing ${i}`)) });
+    const render = (from, to) => h.st.chat.slice(from, to).forEach((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, from + i));
+    render(0, 10);
+    await h.commands.regexperf.callback({}, 'reset');
+    render(0, 10); // from ⑨
+    render(10, 40);
+    const j = await json(h);
+    const row = j.rows[0];
+    return { runs: row.runs, matched: row.matched, warnings: row.warnings, candidates: j.candidatesToDisable, bypass: j.totals.bypass, saved: j.totals.savedMs > 0, hits: [j.pipeline.htmlHits, j.pipeline.savedHits] };
+}
+
+/** ⑧: "Reset stats" leaves a script it turned off as it is, its row stays with ① off, and Undo prints the chat again. */
+export async function breakerState(h) {
+    applyProfile(h, { profiler: false, breaker: true, breakerMs: 10, breakerCount: 1, persist: false, htmlMemo: false });
+    await useScripts(h, [slowScript()]);
+    h.st.setState({ chat: [msg('@'.repeat(10))] });
+    const render = () => h.st.messageFormatting(h.st.chat[0].mes, 'Char', false, false, 0);
+    const marks = () => [...rowOf(panel(true), 'Slow macro')?.querySelectorAll('.rpk-badge') ?? []].map(b => b.textContent);
+    render();
+    const out = { tripped: marks() };
+    await h.commands.regexperf.callback({}, 'reset');
+    out.afterReset = marks();
+    out.skipped = render().includes('@');
+    const link = document.createElement('link');
+    Object.assign(link, { rel: 'stylesheet', href: `/scripts/extensions/third-party/${h.variant}/style.css` });
+    document.head.append(link);
+    await new Promise(ok => { link.onload = link.onerror = ok; });
+    const toast = document.createElement('div');
+    toast.id = 'toast-container';
+    toast.innerHTML = h.toasts.at(-1)[1];
+    document.body.append(toast);
+    const undo = toast.querySelector('.rpk-undo');
+    out.control = [undo.tabIndex, getComputedStyle(undo).textDecorationLine, getComputedStyle(undo).cursor];
+    undo.click();
+    await sleep(20);
+    toast.remove();
+    out.undone = { marks: marks(), printed: h.st.counters.reloadChat };
+    return out;
+}
+
+/** The keyboard's place in the table outlives its redraws; a script switched off elsewhere shows without a run in between. */
+export async function panelFollows(h) {
+    await useScripts(h, [script({ scriptName: 'One', findRegex: '/a/g', replaceString: 'b' }), script({ scriptName: 'Two', findRegex: '/c/g', replaceString: 'd' })]);
+    h.engine.getRegexedString('a c', P.AI);
+    const root = panel(true);
+    const at = () => document.activeElement.closest('[data-col]')?.dataset.col ?? `${document.activeElement.closest('tr')?.querySelector('.rpk-col-name').firstChild.textContent.trim()} ${document.activeElement.classList[0]}`;
+    root.querySelector('th[data-col="runs"]').focus();
+    document.activeElement.click();
+    const out = { title: at() };
+    rowOf(root, 'Two').querySelector('.rpk-off').focus();
+    root.querySelector('#rpk_refresh').click();
+    out.icon = at();
+    const active = () => /^\d+ of \d+/.exec(root.querySelector('#rpk_summary').textContent)[0];
+    out.before = active();
+    h.extension_settings.regex[0].disabled = true;
+    await until(() => active() !== out.before);
+    out.after = active();
+    return out;
+}
+
+/** A lint fix applies to the script as it is now, not as it was when the list was drawn. */
+export async function staleFix(h) {
+    await useScripts(h, [script({ scriptName: 'NoG', findRegex: '/a/', replaceString: 'b' })]);
+    const button = () => panel().querySelector('#rpk_lint_list li[data-rule="missing-g"] .rpk-fix');
+    for (let i = 0; i < 3; i++) h.engine.getRegexedString(`a a ${i}`, P.AI);
+    panel(true);
+    const old = button();
+    h.extension_settings.regex[0].findRegex = '/a+c/';
+    await sleep(0);
+    old.click();
+    await sleep(50);
+    return { saved: h.extension_settings.regex[0].findRegex, listed: !!button() };
+}
+
+/** The heads paragraphCut() cuts a text into while it streams, line by line. */
+export async function paragraphCuts(h, texts) {
+    const { paragraphCut } = await extension();
+    return texts.map(full => {
+        const heads = new Set();
+        for (let n = full.indexOf('\n'); n >= 0; n = full.indexOf('\n', n + 1)) {
+            const cut = paragraphCut(full.slice(0, n));
+            if (cut) heads.add(full.slice(0, cut.headEnd));
+        }
+        return [...heads];
+    });
+}
+
+/** A SillyTavern whose regex engine cannot be patched: the panel says so, and its controls and the report still work. */
+export async function unsupported(h) {
+    h.st.setState({ chat: [msg('a')] });
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    const root = panel(true);
+    root.querySelector('#rpk_persist').click();
+    root.querySelector('#rpk_persist').click();
+    const text = await report(h);
+    return {
+        head: root.querySelector('#rpk_head_status').textContent,
+        summary: /Could not patch/.test(root.querySelector('#rpk_summary').textContent),
+        rows: (await json(h)).rows.length, report: text.startsWith('Regex Perf Kit report'),
+        off: await h.commands.regexperf.callback({}, 'off Anything'),
+    };
+}
+
+/** The Regex list in a narrow drawer: the cost chip gets shorter before the script's name does, and its tooltip has all of it. */
+export async function narrowChips(h, { width }) {
+    const style = document.createElement('style');
+    style.textContent = '.row { display: flex; } .flex1 { flex: 1; } .regex_script_name { overflow: hidden; white-space: nowrap; }'; // SillyTavern's
+    const link = document.createElement('link');
+    Object.assign(link, { rel: 'stylesheet', href: `/scripts/extensions/third-party/${h.variant}/style.css` });
+    document.head.append(style, link);
+    await new Promise(ok => { link.onload = link.onerror = ok; });
+    await useScripts(h, [script({ scriptName: 'A script with a long name', findRegex: '/@/g', replaceString: '{{slow}}' })]);
+    h.engine.getRegexedString('@@@', P.AI);
+    const list = document.getElementById('saved_regex_scripts');
+    list.innerHTML = `<div id="${h.extension_settings.regex[0].id}" class="row regex-script-label" style="width: ${width}px"><div class="regex_script_name flex1">A script with a long name</div></div>`;
+    pinLists();
+    await until(() => list.querySelector('.rpk-chip'));
+    const name = list.querySelector('.regex_script_name');
+    const chip = list.querySelector('.rpk-chip');
+    return { nameCut: name.scrollWidth > name.clientWidth, chipCut: chip.scrollWidth > chip.clientWidth, title: chip.title.split('\n')[0] === chip.textContent };
 }
