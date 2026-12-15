@@ -267,6 +267,7 @@ export async function escapedSubst(h) {
     const s = script({ scriptName: 'Escaped char', findRegex: '/{{char}}: (.+)/g', replaceString: '<b>$1</b>', substituteRegex: 2, markdownOnly: true });
     await useScripts(h, [s]);
     const mes = 'Dr. A (B): hello';
+    h.st.setState({ chat: [msg('first'), msg(mes)] });
     const source = h.st.substituteParamsExtended('{{char}}: (.+)', {}, (x) => x.replace(/[.^$*+?{}[\]\\/|()]/g, '\\$&'));
     const display = () => h.engine.getRegexedString(mes, P.AI, { isMarkdown: true });
     const first = display();
@@ -274,10 +275,10 @@ export async function escapedSubst(h) {
     // Unknown patterns (compiled outside any script) still get a needle; the literal column must show it.
     'xx abc yy'.replace(h.engine.RegexProvider.instance.get('/abc/g'), 'z');
     await generationStart(h);
-    h.st.setState({ streamingProcessor: { messageId: 0, isFinished: false, isStopped: false } });
-    const live = display();
+    h.st.setState({ streamingProcessor: { messageId: 1, isFinished: false, isStopped: false } });
+    const live = h.st.messageFormatting(mes, 'Dr. A (B)', false, false, 1);
     h.st.setState({ streamingProcessor: null });
-    await generationEnd(h, 'GENERATION_ENDED', 1);
+    await generationEnd(h, 'GENERATION_ENDED', 2);
     return { first, second, live, report: await report(h) };
 }
 
@@ -841,9 +842,8 @@ export async function memoHash(h) {
 }
 
 /**
- * ⑤ key: two same-length messages with the same fnv1a hash must not share a stored result. What an older version wrote
- * into the chat file (extra.regex_perf_cache) is still served when its key matches, ignored in an older key format, and
- * never written again.
+ * ⑤ key: two same-length messages with the same fnv1a hash must not share a stored result. What a version before 0.5.0
+ * left in the chat file (extra.regex_perf_cache) is neither served nor touched.
  */
 export async function persistKey(h) {
     applyProfile(h, { persist: true });
@@ -858,13 +858,11 @@ export async function persistKey(h) {
     const row = rows.find(r => r.h === out[1]);
     let legacy = null;
     if (row) { // the baseline has no rows: the chat-file steps are for the current code (and plain SillyTavern, which ignores the entry)
-        h.st.setState({ chatId: 'legacy-' + h.st.chatId }); // another chat: nothing stored for it, so the chat-file entry is what ⑤ finds
+        h.st.setState({ chatId: 'legacy-' + h.st.chatId }); // another chat: nothing stored for it, so ⑤ could find the chat-file entry only
         await h.eventSource.emit(h.event_types.CHAT_CHANGED);
         await settle(h);
         setControl(panel(), 'rpk_htmlMemo', false); // ⑨ (memory, not per chat) would serve the message first
-        h.st.chat[0].extra.regex_perf_cache = { k: row.k, v: 'LEGACY' };
-        out.push(render());
-        h.st.chat[0].extra.regex_perf_cache = { k: row.k.replace(/^[^:]+/, 'old'), v: 'STALE' }; // an older key format: ignored
+        h.st.chat[0].extra.regex_perf_cache = { k: row.k, v: 'OLD' };
         out.push(render());
         legacy = { ...h.st.chat[0].extra.regex_perf_cache };
     }
@@ -1063,9 +1061,9 @@ export async function fastPathEquivalence(h, { seed, scripts = 80 }) {
         '/(\\w+) (\\w+)/g', '/(?<a>x)(y)?/g', '/\\[(.*?)\\]/g', '/(a)|(b)/g', '/x/g', '/x/', '/(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)/g',
         '/(?<n>\\d+)-(?<m>\\d+)/g', '/()/g', '/(a*)/g', '/^/gm', '/(A)/gi', '/(.)(.)/gs', '/(😀)/gu', '/(?<q>")(.*?)(?<r>")/g', '/b(?=x)/g', '/(x)(?!y)/g',
     ];
-    const TOKENS = ['$0', '$1', '$2', '$3', '$10', '$11', '$12', '$<n>', '$<a>', '$<zz>', '{{match}}', '{{MATCH}}', '$$', '$', '$&', '$`', '$\'', 'a', 'b', '-', '$01', '$1x', '$<', '>', '{', '}', '$00', '$007', ' ', '\n', '"'];
-    const TRIMS = [[], [], ['"'], ['a'], [''], ['x', '-'], ['\n']];
-    const ALPHA = 'abx yz[]"-\n123AB{}$<>😀';
+    const TOKENS = ['$0', '$1', '$2', '$3', '$10', '$11', '$12', '$<n>', '$<a>', '$<zz>', '{{match}}', '{{MATCH}}', '$$', '$', '$&', '$`', '$\'', 'a', 'b', '-', '$01', '$1x', '$<', '>', '{', '}', '$00', '$007', ' ', '\n', '"', '\\{', '\\'];
+    const TRIMS = [[], [], ['"'], ['a'], [''], ['x', '-'], ['\n'], ['\\{']];
+    const ALPHA = 'abx yz[]"-\n123AB{}$<>\\😀';
     const input = () => Array.from({ length: Math.floor(rand() * 30) }, () => ALPHA[Math.floor(rand() * ALPHA.length)]).join('');
     let compared = 0;
     let mismatch = null;
@@ -1181,10 +1179,10 @@ export async function memoSame(h) {
     return { same: out[0] === str && out[1] === str, bytes: json?.memo.bytes ?? 0, hits: json?.rows[0]?.hits ?? 0, len: str.length };
 }
 
-/** Feature list 3 row 5 / 1.3. Script info is rebuilt on events or when the script lists' fingerprint changes, not on a timer. */
+/** Feature list 3 row 5 / 1.3. Script info is rebuilt on events or when the script lists differ from their snapshot, not on a timer. */
 export async function rebuilds(h) {
     await useScripts(h, [
-        script({ scriptName: 'A', findRegex: '/a/g', replaceString: 'A' }),
+        script({ scriptName: 'A', findRegex: '/a/g', replaceString: 'A', minDepth: NaN, maxDepth: NaN }), // as the editor leaves empty depth fields
         script({ scriptName: 'B', findRegex: '/b/g', replaceString: 'B' }),
     ]);
     const json = async () => JSON.parse(await h.commands.regexperf.callback({}, 'json')).scripts;
@@ -2084,6 +2082,8 @@ export async function abandonedStarts(h) {
         for (let i = 0; i < 10; i++) display();
         return h.calls.getContext - before;
     };
+    h.st.setState({ chat: [msg('ab')] });
+    const render = () => h.st.messageFormatting('ab', 'Char', false, false, 0);
     const felt = async () => (await json(h)).felt;
     const busy = (ms) => { const end = performance.now() + ms; while (performance.now() < end) { /* a long task */ } };
     display();
@@ -2106,10 +2106,10 @@ export async function abandonedStarts(h) {
     document.body.dataset.generating = 'true'; // a start that got underway late: SillyTavern marks the page
     await sleep(0);
     h.st.setState({ streamingProcessor: { messageId: 0, isFinished: false, isStopped: false } });
-    r.lateLive = display();
+    r.lateLive = render();
     r.liveContexts = contexts(); // the streaming processor is read without getContext()
     h.st.streamingProcessor.isFinished = true;
-    r.lateFinished = display();
+    r.lateFinished = render();
     h.st.setState({ streamingProcessor: null });
     await generationEnd(h);
     return r;
@@ -2919,4 +2919,355 @@ export async function touchHelp(h) {
     const title = th.title;
     th.click();
     return { hoverNone: matchMedia('(hover: none)').matches, title, toasts: h.toasts.slice(n).map(([k, m]) => `${k}: ${m}`), sorted: root.querySelector('#rpk_table th[data-col="runs"]').getAttribute('aria-sort') };
+}
+
+/**
+ * A script with both "Alter Chat Display" and "Alter Outgoing Prompt" runs on display too: editing it or turning it off
+ * must reach the message although ⑨ and ⑤ hold its last render.
+ */
+export async function bothDisplayAndPrompt(h) {
+    applyProfile(h, { persist: true });
+    const both = { markdownOnly: true, promptOnly: true };
+    const s = script({ scriptName: 'Both', findRegex: '/a/g', replaceString: 'b', ...both });
+    await useScripts(h, [s]);
+    h.st.setState({ chat: [msg('a')] });
+    const render = () => h.st.messageFormatting('a', 'Char', false, false, 0);
+    const outs = [render(), render()];
+    await useScripts(h, [{ ...s, replaceString: 'c' }]);
+    outs.push(render());
+    await useScripts(h, [{ ...s, disabled: true }]);
+    outs.push(render());
+    return outs;
+}
+
+/**
+ * SillyTavern's regex editor saves a script and reloads the chat: the messages are printed before CHAT_CHANGED, and
+ * SETTINGS_UPDATED comes with the settings file, a second later. An edit that keeps every length the same must show in
+ * that print. Each edit: what the editor changes, and the message rendered right after.
+ */
+export async function editThenReload(h) {
+    applyProfile(h, { persist: true });
+    h.st.setState({ name1: 'Ann', name2: 'C.t', chat: [msg('[a] C.t Cat')] });
+    const base = script({ scriptName: 'Edited', findRegex: '/\\[a\\]/g', replaceString: '#f00', markdownOnly: true });
+    const name = script({ scriptName: 'Name', findRegex: '{{char}}', replaceString: 'N', markdownOnly: true });
+    await useScripts(h, [base, name]);
+    const render = () => h.st.messageFormatting(h.st.chat[0].mes, 'C.t', false, false, 0);
+    const outs = { before: [render(), render()] };
+    const edit = async (label, at, patch) => {
+        h.extension_settings.regex[at] = { ...h.extension_settings.regex[at], ...patch }; // the editor puts a new object in its place
+        await sleep(40); // the chat file is fetched
+        outs[label] = render(); // printMessages()
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+        render(); // the page goes on: the script info is read again before the next edit
+    };
+    await edit('replacement', 0, { replaceString: '#0f0' });
+    await edit('placement', 0, { placement: [P.USER] });
+    await edit('placement back', 0, { placement: [P.AI] });
+    await edit('depth', 0, { minDepth: 5 });
+    await edit('depth back', 0, { minDepth: null });
+    await edit('match', 0, { replaceString: '$0$0' });
+    await edit('trim', 0, { trimStrings: ['a'] });
+    await edit('trim changed', 0, { trimStrings: ['['] });
+    await edit('raw macros in the pattern', 1, { substituteRegex: 1 });
+    await edit('escaped macros in the pattern', 1, { substituteRegex: 2 });
+    return outs;
+}
+
+/** SillyTavern's macro engine unescapes \{ and \} in every replacement: the fast path must leave such a text to it. */
+export async function escapedBraces(h) {
+    applyProfile(h, { memo: false });
+    await useScripts(h, [script({ scriptName: 'Quote', findRegex: '/"(.*?)"/g', replaceString: '<q>$1</q>' })]);
+    const run = (s) => h.engine.getRegexedString(s, P.AI);
+    const outs = [];
+    for (let i = 0; i < 5; i++) outs.push(run(`"plain ${i}"`)); // past the checked first runs
+    outs.push(run('"\\{1, 2\\}"'), run('outside \\{x\\} "in"'));
+    const fast = h.commands.regexperf ? (await json(h)).totals.fastRuns : 0;
+    return { outs, fast, warnings: h.warnings.filter(w => w.includes('fast path')) };
+}
+
+/**
+ * Macro syntax SillyTavern evaluates in the matched text: what a lookaround captured is no part of the match itself, and
+ * a {{random}} in a match rolls again on every render, ⑨ and ⑤ or not. {{user}} keeps its value: such a message is kept.
+ */
+export async function evaluatedMatch(h) {
+    applyProfile(h, { persist: true });
+    await useScripts(h, [
+        script({ scriptName: 'Ahead', findRegex: '/note(?=(.*))/g', replaceString: '[$1]' }),
+        script({ scriptName: 'Quote', findRegex: '/"(.*?)"/g', replaceString: '<q>$1</q>', markdownOnly: true }),
+    ]);
+    const dice = '{{random::1::2::3::4::5::6}}';
+    h.st.setState({ name1: 'Ann', chat: [msg('first'), msg(`say "${dice}"`), msg('say "{{user}}"')] }); // SillyTavern writes the macros of message 0 into the chat
+    const ahead = () => h.engine.getRegexedString('note ' + dice, P.AI);
+    const render = (i) => h.st.messageFormatting(h.st.chat[i].mes, 'Char', false, false, i);
+    const out = { ahead: [ahead(), ahead()], dice: [render(1), render(1)], user: [render(2), render(2)] };
+    out.htmlHits = h.commands.regexperf ? (await json(h)).pipeline.htmlHits : null;
+    return out;
+}
+
+/**
+ * ④ incremental: two scripts with one pattern and different replacements share a wrapper, and a script with {{random}}
+ * gives another result per run: neither may reuse the lines formatted before.
+ */
+export async function incrementalShared(h) {
+    applyProfile(h, { streamingThrottle: true, streamingThrottleMs: 0, htmlMemo: false, persist: false });
+    await useScripts(h, [
+        script({ scriptName: 'Same', findRegex: '/x/g', replaceString: '{{match}}', markdownOnly: true }),
+        script({ scriptName: 'Twice', findRegex: '/x/g', replaceString: 'xx', markdownOnly: true }),
+        script({ scriptName: 'Dice', findRegex: '/\\[d\\]/g', replaceString: '{{random::1::2::3}}', markdownOnly: true }),
+    ]);
+    h.st.setState({ chat: [msg('')] });
+    await generationStart(h);
+    h.st.setState({ streamingProcessor: { messageId: 0, isFinished: false, isStopped: false } });
+    const outs = [];
+    let text = '';
+    for (const line of ['one', 'two', 'three', 'four', 'five', 'x', 'six', 'seven [d]', 'eight', 'nine']) {
+        text += line + '\n';
+        h.st.chat[0].mes = text;
+        outs.push(h.st.messageFormatting(text, 'Char', false, false, 0).replace(/(seven) \d/, '$1 D'));
+    }
+    const rows = h.commands.regexperf ? (await json(h)).rows : [];
+    h.st.setState({ streamingProcessor: null });
+    await generationEnd(h, 'GENERATION_ENDED', 1);
+    return { outs, incremental: Object.fromEntries(rows.map(r => [r.name, r.incrementalRuns])), warnings: h.warnings.filter(w => w.includes('incremental')) };
+}
+
+/** Scripts without an id (written into a card by another tool) cannot be told apart by it: turning one off leaves the others alone. */
+export async function scriptsWithoutId(h) {
+    await useScripts(h, [
+        script({ id: undefined, scriptName: 'NoId A', findRegex: '/a/', replaceString: 'A' }),
+        script({ id: undefined, scriptName: 'NoId B', findRegex: '/b/g', replaceString: 'B' }),
+    ]);
+    for (let i = 0; i < 3; i++) h.engine.getRegexedString(`a a b ${i}`, P.AI);
+    const reply = await h.commands.regexperf.callback({}, 'off NoId A');
+    const root = panel(true);
+    root.querySelector('#rpk_lint_list li[data-rule="missing-g"] .rpk-fix')?.click();
+    await sleep(30);
+    return { reply, scripts: h.extension_settings.regex.map(s => [s.findRegex, s.disabled]), actions: rowOf(root, 'NoId B').querySelectorAll('.rpk-off, .rpk-edit').length };
+}
+
+/** "Add g" on a pattern typed without delimiters that looks delimited (/path/to: "to" is no flag list). */
+export async function addGToPath(h) {
+    const s = script({ scriptName: 'Path', findRegex: '/path/to', replaceString: 'X' });
+    await useScripts(h, [s]);
+    const run = (i) => h.engine.getRegexedString(`/path/to /path/to ${i}`, P.AI);
+    for (let i = 0; i < 3; i++) run(i);
+    const before = run(3);
+    panel(true).querySelector('#rpk_lint_list li[data-rule="missing-g"] .rpk-fix')?.click();
+    await sleep(30);
+    return { before, saved: h.extension_settings.regex[0].findRegex, after: run(4) };
+}
+
+/** IndexedDB that stops opening: the usage under ⑤ stays at zero instead of going negative with every store. */
+export async function persistUnavailable(h) {
+    applyProfile(h, { persist: true });
+    await useScripts(h, [script({ findRegex: '/a/g', replaceString: 'b', markdownOnly: true })]);
+    h.st.setState({ chat: ['a1', 'a2', 'a3'].map(m => msg(m)) });
+    await sleep(100); // the first opening, at APP_READY
+    await new Promise(ok => { // a newer version asked for and given up: the extension closes its connection, the rows stay
+        const req = indexedDB.open('regex_perf_kit', 2);
+        req.onupgradeneeded = () => req.transaction.abort();
+        req.onsuccess = req.onerror = () => ok();
+    });
+    indexedDB.open = () => { throw new Error('no storage'); };
+    const usage = [];
+    for (let i = 0; i < 3; i++) {
+        h.st.messageFormatting(h.st.chat[i].mes, 'Char', false, false, i);
+        await sleep(300); // past the flush
+        const { persist } = (await json(h)).memo;
+        usage.push([persist.dbRows, persist.dbBytes]);
+    }
+    delete indexedDB.open;
+    return { usage, text: panel(true).querySelector('#rpk_usage').textContent };
+}
+
+/** "Reset stats" takes the cost chips off the Regex extension's list too, not only at the next regex run. */
+export async function chipsAfterReset(h) {
+    const s = script({ scriptName: 'Chip', findRegex: '/a/g', replaceString: 'b' });
+    await useScripts(h, [s]);
+    const list = document.getElementById('saved_regex_scripts');
+    list.innerHTML = `<div id="${s.id}" class="regex-script-label"><span class="regex_script_name">Chip</span></div>`;
+    pinLists();
+    h.engine.getRegexedString('aaa', P.AI);
+    await sleep(1200);
+    const before = list.querySelectorAll('.rpk-chip').length;
+    panel().querySelector('#rpk_reset').click();
+    await sleep(700);
+    const after = list.querySelectorAll('.rpk-chip').length;
+    list.innerHTML = '';
+    return { before, after };
+}
+
+/** A second press on the table within the release delay of the first holds the redraws again. */
+export async function tableHoldTwice(h) {
+    await useScripts(h, [script({ scriptName: 'A', findRegex: '/a/g', replaceString: 'A' }), script({ scriptName: 'B', findRegex: '/c/g', replaceString: 'C' })]);
+    const heavy = (ch, n) => { for (let i = 0; i < n; i++) h.engine.getRegexedString(ch.repeat(3000) + n + i, P.AI); };
+    heavy('a', 40);
+    heavy('c', 1);
+    const root = panel(true);
+    const tbody = root.querySelector('#rpk_table tbody');
+    const cell = tbody.querySelector('td');
+    const top = () => tbody.querySelector('tr .rpk-col-name')?.firstChild.textContent.trim();
+    const point = (type) => cell.dispatchEvent(new PointerEvent(type, { bubbles: true }));
+    point('pointerdown');
+    point('pointerup');
+    await sleep(30);
+    point('pointerdown');
+    await sleep(150); // the first press's release delay has passed
+    heavy('c', 400);
+    root.querySelector('#rpk_refresh').click();
+    const held = top();
+    point('pointerup');
+    await sleep(250);
+    return { held, after: top() };
+}
+
+/** "Clear saved results" drops ⑨'s copy too: else the next render is served from memory and stored in ⑤ again. */
+export async function clearDropsHtml(h) {
+    applyProfile(h, { persist: true });
+    await useScripts(h, [script({ findRegex: '/a/g', replaceString: 'b', markdownOnly: true })]);
+    let extra = ' one'; // what another extension's hook adds; its setting is not part of the key
+    h.MessageFormatter.addHook((mes) => mes + extra, { stage: h.MessageFormatter.stage.AFTER_REGEX });
+    h.st.setState({ chat: [msg('a')] });
+    const render = () => h.st.messageFormatting('a', 'Char', false, false, 0);
+    const outs = [render()];
+    await settle(h);
+    extra = ' two';
+    outs.push(render());
+    panel().querySelector('#rpk_clear_persist').click();
+    await sleep(100);
+    outs.push(render());
+    return outs;
+}
+
+/**
+ * The regex editor's Test Mode runs an unsaved copy of a script through the engine, with the saved script's pattern: it
+ * must show the replacement being typed, and its result must not reach the chat. The editor's #regex_test_mode is in the
+ * page as long as the editor is open.
+ */
+export async function editorTestMode(h) {
+    applyProfile(h, { htmlMemo: false, persist: false });
+    const s = script({ scriptName: 'Mood', findRegex: '/<mood>(.*?)<\\/mood>/g', replaceString: 'OLD[$1]', markdownOnly: true });
+    await useScripts(h, [s]);
+    h.st.setState({ chat: Array.from({ length: 6 }, (_, i) => msg(`<mood>m${i}</mood>`)) });
+    const render = (text) => h.st.messageFormatting(text, 'Char', false, false, 1);
+    h.st.chat.forEach(m => render(m.mes)); // past ⑥'s checked first runs
+    const editor = document.createElement('div');
+    editor.id = 'regex_test_mode';
+    document.body.append(editor);
+    const typed = { ...s, id: 'test', replaceString: 'NEW[$1]', markdownOnly: false };
+    const test = (text) => h.engine.runRegexScript(typed, `<mood>${text}</mood>`);
+    const tested = [test('m1'), test('y'), test('z')];
+    editor.remove();
+    return { tested, chat: [render('<mood>y</mood>'), render('<mood>z</mood>')], warnings: h.warnings.filter(w => w.includes('fast path')) };
+}
+
+/** A $ in a name or the persona is text: with trim strings too, it is no group reference. */
+export async function dollarInPersona(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false });
+    h.st.power_user.persona_description = 'Earns $2 a day, $1 an hour';
+    h.st.setState({ name1: 'A$1', chat: Array.from({ length: 6 }, (_, i) => msg(`Hi <who>Me${i}-</who>`)) });
+    await useScripts(h, [script({ findRegex: '/<who>(.*?)<\\/who>/g', replaceString: '$1: {{persona}} {{user}}', trimStrings: ['-'], markdownOnly: true })]);
+    return h.st.chat.map((m, i) => {
+        try {
+            return h.st.messageFormatting(m.mes, 'Char', false, false, i);
+        } catch (e) {
+            return 'THROW ' + e.message;
+        }
+    });
+}
+
+/** A rename that makes a RAW {{user}} pattern equal to another script's pattern: each script keeps its own replacement. */
+export async function renameOntoPattern(h) {
+    applyProfile(h, { persist: true });
+    h.st.setState({ name1: 'User', chat: [msg('first'), msg('Minsu and User')] });
+    await useScripts(h, [
+        script({ scriptName: 'Fixed', findRegex: '/Minsu/g', replaceString: '[A]$0', placement: [P.USER], markdownOnly: true }),
+        script({ scriptName: 'Name', findRegex: '/{{user}}/g', replaceString: '<B>$0</B>', substituteRegex: 1, markdownOnly: true }),
+    ]);
+    const render = (isUser) => h.st.messageFormatting('Minsu and User', isUser ? 'User' : 'Char', false, isUser, 1);
+    const outs = [render(false), render(true)];
+    h.st.setState({ name1: 'Minsu' });
+    outs.push(render(false), render(true));
+    await h.eventSource.emit(h.event_types.SETTINGS_UPDATED);
+    outs.push(render(false), render(true));
+    h.st.setState({ name1: 'User' });
+    outs.push(render(false), render(true));
+    return outs;
+}
+
+/** $2 without groups makes SillyTavern insert the whole message, whose macros it then evaluates: such a result is not kept. */
+export async function strayGroupRef(h) {
+    applyProfile(h, { persist: true });
+    await useScripts(h, [
+        script({ scriptName: 'Save', findRegex: '/foo/g', replaceString: '[$2]' }),
+        script({ scriptName: 'Show', findRegex: '/bar/g', replaceString: '[$2]', markdownOnly: true }),
+    ]);
+    h.st.setState({ name1: 'User', chat: [msg('first'), msg('bar {{random::1::2::3}}')] });
+    const save = () => h.engine.getRegexedString('foo {{user}}', P.AI);
+    const outs = [save()];
+    h.st.setState({ name1: 'Alice' });
+    outs.push(save());
+    const show = () => h.st.messageFormatting(h.st.chat[1].mes, 'Char', false, false, 1);
+    const shown = [show(), show()];
+    return { outs, rolls: shown[0] !== shown[1] };
+}
+
+/** ④ rests the display scripts of the streamed message only: a bias line (message id -1) and /regex run theirs. */
+export async function streamOtherRuns(h) {
+    const s = script({ findRegex: '/a/g', replaceString: 'A', markdownOnly: true });
+    await useScripts(h, [s]);
+    h.st.setState({ chat: [msg('a'), msg('a')] });
+    await generationStart(h);
+    h.st.setState({ streamingProcessor: { messageId: 1, isFinished: false, isStopped: false } });
+    const out = {
+        streamed: h.st.messageFormatting('a', 'Char', false, false, 1),
+        bias: h.st.messageFormatting('a', '', false, false, -1, {}, false),
+        command: h.engine.runRegexScript(s, 'a'),
+    };
+    h.st.setState({ streamingProcessor: null });
+    await generationEnd(h, 'GENERATION_ENDED', 2);
+    return out;
+}
+
+/** "Reset stats" while a measurement runs: the stats stay reset when it ends. */
+export async function resetDuringMeasure(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false });
+    await useScripts(h, [script({ scriptName: 'R', findRegex: '/r/g', replaceString: '{{slow}}' })]);
+    h.st.setState({ chat: Array.from({ length: 40 }, () => msg('r')) });
+    h.extension_settings.regex[0].markdownOnly = true;
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    for (let i = 1; i < 21; i++) h.st.messageFormatting('r', 'Char', false, false, i);
+    const runs = async () => (await json(h)).totals.calls;
+    const before = await runs();
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true }); // its yield() would hold our timer back (see measureAsync)
+    try {
+        const measuring = h.commands.regexperf.callback({}, 'measure');
+        await sleep(30);
+        await h.commands.regexperf.callback({}, 'reset');
+        const said = await measuring;
+        return { before, after: await runs(), measured: /ms/.test(said) };
+    } finally {
+        delete globalThis.scheduler;
+    }
+}
+
+/** The lint's "missing g" looks at the whole text: ^ does not match again after the first match. */
+export async function lintAnchored(h) {
+    await useScripts(h, [
+        script({ scriptName: 'Start', findRegex: '/^\\S+ /', replaceString: '' }),
+        script({ scriptName: 'Twice', findRegex: '/\\d/', replaceString: '#' }),
+        script({ scriptName: 'After', findRegex: '/(?<=x)y/', replaceString: 'Y' }),
+    ]);
+    for (let i = 0; i < 4; i++) h.engine.getRegexedString(`one two 1${i} xy xy`, P.AI);
+    const { lint } = await json(h);
+    return lint.filter(l => l.rule === 'missing-g').map(l => l.script).sort();
+}
+
+/** A script ⑦ has skipped every time has a row with its fuse mark. */
+export async function fusedOnly(h) {
+    applyProfile(h, { fuse: true, fuseLen: 1000 });
+    await useScripts(h, [script({ scriptName: 'Risky', findRegex: '/(x+)+y/g', replaceString: '' })]);
+    h.engine.getRegexedString('x '.repeat(1000) + 'y', P.AI);
+    const row = rowOf(panel(true), 'Risky');
+    return row ? [...row.querySelectorAll('.rpk-badge')].map(b => b.textContent) : null;
 }

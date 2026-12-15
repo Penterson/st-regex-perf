@@ -105,7 +105,8 @@ const LEGACY = { user: 'user', bot: 'char', char: 'char', group: 'char', charifn
 /**
  * A small macro engine with the properties that matter here: names come from the current state, legacy <USER>
  * markers are honored, {{random::a::b}} gives a different value on every evaluation, unknown macros stay as-is
- * and postProcessFn sees each substituted value (substitute_find_regex.ESCAPED relies on that).
+ * and postProcessFn sees each substituted value (substitute_find_regex.ESCAPED relies on that). As the engine SillyTavern
+ * uses by default (experimental_macro_engine), it unescapes braces in whatever it is given, macros or not: \{ becomes {.
  * Accepts both call forms SillyTavern uses: (content, options) and the legacy (content, name1, name2).
  */
 export function substituteParams(content, options = {}) {
@@ -129,7 +130,7 @@ export function substituteParams(content, options = {}) {
         if (envKey === undefined) return m;
         const value = env[envKey];
         return post(String(typeof value === 'function' ? value() : value));
-    });
+    }).replace(/\\([{}])/g, '$1');
 }
 
 export function substituteParamsExtended(content, additionalMacro = {}, postProcessFn = (x) => x) {

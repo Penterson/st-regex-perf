@@ -114,20 +114,6 @@ export const MINLEN = [
     ['a\\k<n>(?<n>b)', '', 2],
 ];
 
-/** [pattern, flags, nested quantifier expected] */
-export const NESTED = [
-    ['(a+)+', '', true],
-    ['(?:\\w+\\s?)*$', '', true],
-    ['(?:a|b+)*', '', true],
-    ['((a*))+', '', true],
-    ['(a+){2,}', '', true],
-    ['(a+){1,5}', '', false],
-    ['(a+)?', '', false],
-    ['a+b+', '', false],
-    ['(?:ab)+', '', false],
-    ['[\\s\\S]*', '', false],
-];
-
 /**
  * [replaceString, pattern, flags, expected native template (null: the fast path does not apply)], feature list 1.1:
  * {{match}}/$0 → $&, $n → two-digit $nn when the group exists (else no template: SillyTavern reads the offset or the
@@ -165,7 +151,7 @@ export const REDOS = [
     ['(x+)+', '', 'exp'], ['(a|a)+', '', 'exp'], ['(\\w|\\d)+', '', 'exp'], ['(\\s*\\n){3,}', 'g', 'exp'], ['^(\\s*\\w+)*$', '', 'exp'],
     ['(a*)*', '', 'exp'], ['(?:ab|a)+b', '', 'exp'], ['(\\d+)+$', '', 'exp'], ['([a-z]+)*', '', 'exp'], ['(.+)+x', '', 'exp'],
     ['(?:\\s|\\t)+', '', 'exp'], ['(?:\\w+\\s?)+!', '', 'exp'], ['(a|ab)+', '', 'exp'], ['x(\\s*\\s*)*y', '', 'exp'], ['(?:a+){2,}', '', 'exp'],
-    ['<(.*)*>', '', 'exp'], ['(x+x+)+y', '', 'exp'],
+    ['<(.*)*>', '', 'exp'], ['(x+x+)+y', '', 'exp'], ['(?:a|b+)*', '', 'exp'], ['((a*))+', '', 'exp'],
     ['\\s*\\s*', '', 'poly'], ['.*.*', '', 'poly'], ['[\\s\\S]*?[\\s\\S]*', '', 'poly'], ['\\w*\\w*', '', 'poly'], ['a+a+', '', 'poly'], ['[ab]*b*c', '', 'poly'],
     ['abc', '', null], ['<status>([\\s\\S]*?)<\\/status>', 'g', null], ['\\*\\*(.+?)\\*\\*', 'g', null], ['^#+ (.*)$', 'gm', null], ['[^<]*', '', null],
     ['(a|b)+', '', null], ['\\d+\\s+\\w+', '', null], ['(?:foo|bar)x', '', null], ['a+b+', '', null], ['[ \\t]+$', 'gm', null], ['(.|\\n)*', '', null],
@@ -201,10 +187,6 @@ export function runCases(extractNeedle, buildTemplate, analyzeRedos) {
         const got = extractNeedle(source, flags).needles;
         if (!same(got, want)) throw new Error(`extractNeedle(/${source}/${flags}).needles = ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
     }
-    for (const [source, flags, want] of NESTED) {
-        const got = extractNeedle(source, flags).nested;
-        if (got !== want) throw new Error(`extractNeedle(/${source}/${flags}).nested = ${got}, want ${want}`);
-    }
     for (const [source, flags, want] of TERMS) {
         const got = extractNeedle(source, flags).terms;
         if (!same(got, want)) throw new Error(`extractNeedle(/${source}/${flags}).terms = ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
@@ -225,7 +207,7 @@ export function runCases(extractNeedle, buildTemplate, analyzeRedos) {
         }
         if (want > 0 && re.test('x'.repeat(want - 1))) throw new Error(`/${source}/${flags} matches a string shorter than ${want}`);
     }
-    return { checked: CASES.length + NESTED.length + TERMS.length + REASONS.length + MINLEN.length + (buildTemplate ? TEMPLATES.length : 0) + (analyzeRedos ? REDOS.length : 0) - unsupported.length, unsupported };
+    return { checked: CASES.length + TERMS.length + REASONS.length + MINLEN.length + (buildTemplate ? TEMPLATES.length : 0) + (analyzeRedos ? REDOS.length : 0) - unsupported.length, unsupported };
 }
 
 // Characters whose case folding differs between toLowerCase() and the regex engine, astral characters, syntax

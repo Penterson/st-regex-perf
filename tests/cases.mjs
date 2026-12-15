@@ -165,7 +165,7 @@ test('item 6: the memo has a memory budget with LRU eviction', async ({ each }) 
 });
 
 test('item 7: no getContext() per display script outside a generation; exact check during one', async ({ each }) => {
-    const r = await each('streamingCheck');
+    const r = await each('streamingCheck', null, { hooks: false }); // the engine alone, as before the MessageFormatter hooks
     assert.deepEqual([r.none.idle, r.none.live, r.none.finished, r.none.afterStop], ['AB', 'AB', 'AB', 'AB']);
     assert.ok(r.baseline.idleContexts > 0, 'baseline builds the context for every display script');
     assert.equal(r.current.idleContexts, 0);
@@ -193,7 +193,7 @@ test('extra: ⑤ persisted display output refreshes when the message depth or a 
 
 // Words the Korean UI keeps in English: product and SillyTavern setting names, slash command verbs, data formats,
 // units, the test's script names.
-const EN_ALLOWED = /Regex Perf Kit(?: report)?|SillyTavern|User Settings|Messages to Load|Streaming FPS|Only Format (?:Display|Prompt)|MessageFormatter|IndexedDB|staging|regexperf|reset|text|json|csv|measure|\boff\b|JSON|CSV|Status card|Greedy|Nobody|Digits|status|nothing-here|\bms\b|\bMB\b|\bKB\b|\bST\b|{{(?:user|char|persona|group)}}|\bfuse\b|\bHTML\b|PerformanceObserver|dotAll|Chromium|regex|markdown|sanitize/g;
+const EN_ALLOWED = /Regex Perf Kit(?: report)?|SillyTavern|User Settings|Messages to Load|Streaming FPS|MessageFormatter|IndexedDB|staging|regexperf|reset|text|json|csv|measure|\boff\b|JSON|CSV|Status card|Greedy|Nobody|Digits|status|nothing-here|\bms\b|\bMB\b|\bKB\b|\bST\b|{{(?:user|char|persona|group)}}|\bfuse\b|\bHTML\b|PerformanceObserver|dotAll|Chromium|regex|markdown|sanitize/g;
 
 /** What the Korean panel must say (the plain-language wording of the panel redesign), as shown on screen. */
 const KO_PANEL = [
@@ -511,14 +511,14 @@ test('③ hashed keys (Limits toggle, default off): exact results from half the 
     assert.equal(r.current.hashed.setting, true, 'saved as a setting');
 });
 
-test('⑤ key: 64 bits of the text, so same-length fnv1a collisions do not share a result; chat-file entries of older versions are read, never written', async ({ each }) => {
+test('⑤ key: 64 bits of the text, so same-length fnv1a collisions do not share a result; chat-file entries of old versions are left alone', async ({ each }) => {
     const r = await each('persistKey');
     assert.deepEqual(r.none.out, ['zhj0tclp', 'ti0fsnfk', 'ti0fsnfk']);
     assert.deepEqual(r.baseline.out, ['zhj0tclp', 'zhj0tclp', 'zhj0tclp'], 'baseline serves the colliding message the stored result (bug reproduced)');
-    assert.deepEqual(r.current.out, [...r.none.out, 'LEGACY', 'ti0fsnfk'], 'a matching chat-file entry is served; an older key format is recomputed');
+    assert.deepEqual(r.current.out, [...r.none.out, 'ti0fsnfk'], 'a chat-file entry is not served');
     assert.equal(r.current.rows, 2, 'a row per message text (chat + hash): the text before the edit keeps its row until it ages out');
     assert.match(r.current.key, /^[0-9a-z]+-[0-9a-z]+:8:/, 'two hashes, then the length');
-    assert.deepEqual(r.current.legacy, { k: r.current.key.replace(/^[^:]+/, 'old'), v: 'STALE' }, 'the chat-file entry is left as it was');
+    assert.deepEqual(r.current.legacy, { k: r.current.key, v: 'OLD' }, 'the chat-file entry is left as it was');
     assert.equal(r.current.legacyChatRows, 1, 'the recomputed result went to IndexedDB');
 });
 
@@ -688,11 +688,11 @@ test('feature list 1.2: an unchanged output is stored as a marker, not as a copy
     assert.ok(r.bytes > 0 && r.bytes <= r.len * 2 + 64, `bytes ${r.bytes} for a ${r.len}-character input`);
 });
 
-test('feature list 3 row 5: script info is rebuilt on events or a fingerprint change, never on a timer', async ({ each }) => {
+test('feature list 3 row 5: script info is rebuilt on events or a change in the script lists, never on a timer', async ({ each }) => {
     const r = (await each('rebuilds', null, { variants: ['current'] })).current;
     assert.deepEqual(r.outs, ['AB', 'Ab']);
     assert.equal(r.builds[1], r.builds[0], 'no rebuild while nothing changed');
-    assert.equal(r.builds[2], r.builds[0] + 1, 'one rebuild after the switch, caught by the fingerprint');
+    assert.equal(r.builds[2], r.builds[0] + 1, 'one rebuild after the switch, caught by the snapshot');
     assert.deepEqual(r.active, [2, 2, 1]);
 });
 
@@ -898,7 +898,7 @@ test('④ incremental: the line-local analysis refuses anything that can match o
         '/\\*\\*(.+?)\\*\\*/g': true, '/\\bme\\b/g': true, '/^Step (\\d+):/gm': true, '/[a-z]+$/gm': true, '/(?<=x)y/g': true, '/x(?!y)/g': true,
         '/a|b/g': true, '/[^\\n]+/g': true, '/\\d{2,}/gu': true, '/(a)\\1/g': true,
         '/<s>([\\s\\S]*?)<\\/s>/g': false, '/a\\sb/g': false, '/[^a]/g': false, '/a.b/gs': false, '/\\n/g': false, '/\\W/g': false,
-        '/^x/g': false, '/x$/g': false, '/x/': false, '/x/gy': false, '/a\\Db/g': false, '/[\\s\\S]/g': false,
+        '/^x/g': false, '/x$/g': false, '/\\[x$|b\\]/g': false, '/(?s:a.b)/g': false, '/(?-m:^x)/gm': false, '/[$^]x/g': true, '/\\$x/g': true, '/x/': false, '/x/gy': false, '/a\\Db/g': false, '/[\\s\\S]/g': false,
     };
     const r = (await each('lineLocal', Object.keys(patterns), { variants: ['current'] })).current;
     assert.deepEqual(r, patterns);
@@ -1393,4 +1393,132 @@ test('on a touch screen a sortable column title explains itself when tapped', as
         await p.close();
     }
     assert.deepEqual(p.errors, []);
+});
+
+test('a script with both "Alter Chat Display" and "Alter Outgoing Prompt": an edit and the off switch reach messages ⑨ and ⑤ keep', async ({ each }) => {
+    const r = await each('bothDisplayAndPrompt', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.none, ['b', 'b', 'c', 'a']);
+    assert.deepEqual(r.current, r.none);
+});
+
+test('an edit shows when SillyTavern prints the chat again, before any event, whatever it changed and even at the same length', async ({ each }) => {
+    const r = await each('editThenReload', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.none, {
+        before: ['#f00 C.t Cat', '#f00 C.t Cat'],
+        replacement: '#0f0 C.t Cat',
+        placement: '[a] C.t Cat',
+        'placement back': '#0f0 C.t Cat',
+        depth: '[a] C.t Cat',
+        'depth back': '#0f0 C.t Cat',
+        match: '[a][a] C.t Cat',
+        trim: '[][] C.t Cat',
+        'trim changed': 'a]a] C.t Cat',
+        'raw macros in the pattern': 'a]a] N Cat',
+        'escaped macros in the pattern': 'a]a] N Cat',
+    });
+    assert.deepEqual(r.current, r.none);
+});
+
+test('⑥ leaves \\{ and \\} to SillyTavern, whose macro engine unescapes them in every replacement', async ({ each }) => {
+    const r = await each('escapedBraces', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.none.outs.slice(-2), ['<q>{1, 2}</q>', 'outside \\{x\\} <q>in</q>']);
+    assert.deepEqual(r.current.outs, r.none.outs);
+    assert.ok(r.current.fast >= 2, `plain texts still take the fast path: ${r.current.fast}`);
+    assert.deepEqual(r.current.warnings, []);
+});
+
+test('macro syntax in the matched text: a lookaround\'s capture keeps a result out of ③, a {{random}} keeps the message out of ⑨ and ⑤, a {{user}} does not', async ({ each }) => {
+    const r = await each('evaluatedMatch', null, { variants: ['none', 'current'] });
+    for (const v of [r.none, r.current]) {
+        assert.notEqual(v.ahead[0], v.ahead[1], `rolls again: ${v.ahead}`);
+        assert.notEqual(v.dice[0], v.dice[1], `rolls again: ${v.dice}`);
+        assert.deepEqual(v.user, ['say <q>Ann</q>', 'say <q>Ann</q>']);
+    }
+    assert.equal(r.current.htmlHits, 1, 'the {{user}} message is served from ⑨');
+});
+
+test('④ incremental: scripts sharing a pattern with different replacements, and scripts with other macros, run on the whole prefix', async ({ each }) => {
+    const r = await each('incrementalShared', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.current.outs, r.none.outs);
+    assert.ok(Object.values(r.current.incremental).every(n => n === 0), JSON.stringify(r.current.incremental));
+    assert.deepEqual(r.current.warnings, []);
+});
+
+test('scripts without an id: turning one off or fixing one never touches the others', async ({ each }) => {
+    const r = (await each('scriptsWithoutId', null, { variants: ['current'] })).current;
+    assert.equal(r.reply, '"NoId A" is not in the Regex extension\'s list.');
+    assert.deepEqual(r.scripts, [['/a/', false], ['/b/g', false]]);
+    assert.equal(r.actions, 0, 'no edit or off icon on their rows');
+});
+
+test('lint "Add g" keeps the pattern when it only looks delimited (/path/to)', async ({ each }) => {
+    const r = (await each('addGToPath', null, { variants: ['current'] })).current;
+    assert.equal(r.before, 'X /path/to 3');
+    assert.equal(r.saved, '//path/to/g');
+    assert.equal(r.after, 'X X 4');
+});
+
+test('⑤ without IndexedDB: the usage stays at zero', async ({ each }) => {
+    const r = (await each('persistUnavailable', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.usage, [[0, 0], [0, 0], [0, 0]]);
+    assert.match(r.text, /0\.0 of 64 MB in all chats/);
+});
+
+test('"Reset stats" clears the cost chips in the Regex extension\'s list', async ({ each }) => {
+    const r = (await each('chipsAfterReset', null, { variants: ['current'] })).current;
+    assert.deepEqual(r, { before: 1, after: 0 });
+});
+
+test('a double tap on the table: the second press holds the redraws as the first did', async ({ each }) => {
+    const r = (await each('tableHoldTwice', null, { variants: ['current'] })).current;
+    assert.deepEqual(r, { held: 'A', after: 'B' });
+});
+
+test('"Clear saved results" drops the HTML ⑨ keeps in memory too: the next render is made again', async ({ each }) => {
+    const r = (await each('clearDropsHtml', null, { variants: ['current'] })).current;
+    assert.deepEqual(r, ['b one', 'b one', 'b two']);
+});
+
+test('the regex editor\'s Test Mode shows the replacement being typed, and what it tried never reaches the chat', async ({ each }) => {
+    const r = await each('editorTestMode', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.none, { tested: ['NEW[m1]', 'NEW[y]', 'NEW[z]'], chat: ['OLD[y]', 'OLD[z]'], warnings: [] });
+    assert.deepEqual(r.current, r.none);
+});
+
+test('⑥ with trim strings: a $ in the persona or a name is text, not a group reference', async ({ each }) => {
+    const r = await each('dollarInPersona', null, { variants: ['none', 'current'] });
+    assert.equal(r.none[5], 'Hi Me5: Earns $2 a day, $1 an hour A$1');
+    assert.deepEqual(r.current, r.none);
+});
+
+test('a rename that makes a RAW {{user}} pattern equal to another script\'s: each script keeps its own replacement', async ({ each }) => {
+    const r = await each('renameOntoPattern', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.none.slice(0, 4), ['Minsu and <B>User</B>', '[A]Minsu and User', '<B>Minsu</B> and User', '[A]Minsu and User']);
+    assert.deepEqual(r.current, r.none);
+});
+
+test('a group reference past the last group inserts the message with its macros: ③, ⑨ and ⑤ keep no such result', async ({ each }) => {
+    const r = await each('strayGroupRef', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.none, { outs: ['[foo User] {{user}}', '[foo Alice] {{user}}'], rolls: true });
+    assert.deepEqual(r.current, r.none);
+});
+
+test('④ rests the streamed message only: a bias line and a script run by /regex meanwhile are formatted', async ({ each }) => {
+    const r = (await each('streamOtherRuns', null, { variants: ['current'] })).current;
+    assert.deepEqual(r, { streamed: 'a', bias: 'A', command: 'A' });
+});
+
+test('"Reset stats" during a measurement: the stats are still reset when it ends', async ({ each }) => {
+    const r = (await each('resetDuringMeasure', null, { variants: ['current'] })).current;
+    assert.deepEqual(r, { before: 20, after: 0, measured: true });
+});
+
+test('lint "missing g": only where g would replace more, so not for a pattern anchored at the start', async ({ each }) => {
+    const r = (await each('lintAnchored', null, { variants: ['current'] })).current;
+    assert.deepEqual(r, ['After', 'Twice']);
+});
+
+test('⑦ a script skipped every time is listed in the table with its mark', async ({ each }) => {
+    const r = (await each('fusedOnly', null, { variants: ['current'] })).current;
+    assert.ok(r?.includes('fuse'), JSON.stringify(r));
 });

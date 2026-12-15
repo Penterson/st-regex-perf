@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.6.1 — 2026-12-15
+
+Why this release: a full review of the code against SillyTavern's current sources. It found edits that did not show, results that differed from SillyTavern's own, and a few panel actions that did the wrong thing. The results ⑤ saved before are computed again once, as their key changed.
+
+### Fixes
+
+- A script with both "Alter Chat Display" and "Alter Outgoing Prompt" ticked was left out of the ⑨ and ⑤ keys: after editing it or turning it off, messages kept showing their old result.
+- An edit that kept the lengths of the pattern and the replacement (a color, one tag for another), or changed only the placement, the depth, the trim strings or "Macros in Find Regex", showed one edit late: SillyTavern prints the chat again before any event says that a script changed, and the check in between compared lengths only. Every field is compared now, and the check takes less than half the time it did (400 scripts: 46 µs to 20 µs, at most once per frame).
+- "Macros in Find Regex" switched between off, raw and escaped is part of the scripts' version, and an empty depth field counts the same before and after a page reload (the editor leaves NaN, the settings file null), so ⑤'s results survive the reload after an edit.
+- The regex editor's Test Mode showed the saved replacement instead of the one being typed (the two share a pattern), and the result of a test could be kept and shown in the chat. While the editor is open, runs outside a display render are SillyTavern's own.
+- A script with trim strings and a name macro in its replacement threw when the persona or a name held `$` and a digit ("Earns $2 a day"), which stopped the message from rendering.
+- After a rename, a raw `{{user}}` or `{{char}}` pattern that had become another script's pattern got that script's replacement.
+- ⑥ kept `\{` and `\}` from the matched text, where SillyTavern's macro engine (on by default) writes `{` and `}`. A text, a replacement or a trim string holding them goes through SillyTavern's callback.
+- ③ kept a result although a lookaround had captured macro syntax from outside the match, and ⑨ and ⑤ kept a message whose matched text held a macro such as `{{random}}`: it no longer rolled again. The same for a reference past the last group (`$2` without groups), where SillyTavern inserts the whole message.
+- ④ rests the display scripts of the streamed message only: a bias line shown meanwhile stayed raw, and `/regex` returned its input.
+- ④ incremental: a pattern with an escaped bracket before `$` (`\[x$|b\]`) or a modifier group (`(?s:...)`, `(?-m:^)`) was taken for one that stays inside a line. Scripts with macros other than the name ones, scripts sharing a pattern with different replacements and texts with macro syntax run on the whole prefix.
+- `/regexperf off`, the power button and the lint's fixes tell scripts apart by id: with scripts that have none (cards written by other tools), one click changed all of them. Such scripts get no buttons now, and `/regexperf off` says when it turned nothing off.
+- The lint's "Add g" broke a pattern typed without delimiters that looks delimited (`/path/to` became `/path/tog`). The fix is offered only when the result compiles to the same pattern with g.
+- "Clear saved results" empties ⑨ too: it served the same HTML on the next render, and ⑤ stored it again.
+- ⑤'s usage went below zero where IndexedDB cannot be opened, and a connection the browser closed is opened again.
+- "Reset stats" during a measurement was undone when the measurement ended.
+- The lint's "missing g" no longer flags a pattern anchored at the start (`^`), and a script ⑦ skips every time has its row and mark in the table.
+- "Reset stats" takes the cost chips off the Regex extension's list, and a double tap on the table holds its redraws for the second press too.
+- The panel and the READMEs name the Regex extension's checkboxes as SillyTavern shows them ("Alter Chat Display", "Alter Outgoing Prompt"; they used the old names, "Only Format Display" and "Only Format Prompt").
+
+### Code
+
+- The pattern parser keeps what `^`, `$` and modifier groups are, instead of a second look at the source. Gone: the literal extractor's nested-quantifier flag (the backtracking analyzer replaced it in 0.3.0), the template's unused group count, the message counter kept beside SillyTavern's own chat, ③'s empty buckets; reading ⑤'s old entries from chat files (since 0.5.5 no such entry could match; "Clear saved results" still removes them) and the lint's v and d flag checks (SillyTavern reads a pattern with those flags as plain text).
+
+### Tests
+
+- 19 cases (147), each failing on 0.6.0, and more patterns in the line-local and backtracking tables. The stand-in macro engine unescapes braces as SillyTavern's does, and the fast path's fuzz has backslashes in its texts, replacements and trim strings. Two older cases render a message instead of calling the engine alone while a stream runs.
+
 ## 0.6.0 — 2026-12-06
 
 Why this release: the third stage of the review, on what the panel tells and lets you do: the state of a feature's options, a measurement's progress, warnings seen with the drawer collapsed, the meaning of a mark on a touch screen, where ⚡ goes, a reset that cannot happen by accident, and rows past the table's limit. A minor version: the measure button and the marks act differently when clicked.
