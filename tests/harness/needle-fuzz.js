@@ -312,3 +312,68 @@ export function fuzz(extractNeedle, { seed, patterns }) {
     }
     return { seed, valid, skips, matched, lenSkips, andSkips };
 }
+
+/** easeSource(): [source, flags, the rewritten source or null]. */
+export const EASED = [
+    ['(?:\\s|\\w)*x', '', '(?:[\\s\\w])*x'], ['(?:a|[b-d]|\\n)+', '', '(?:[\\u0061b-d\\u000a])+'], ['(?<n>a|\\d)+', '', '(?<n>[\\u0061\\d])+'],
+    ['([^<]|\\n)*<', '', '([^\\u003c])*<'], ['x(?:(a|b)+y)*', '', 'x(?:([\\u0061\\u0062])+y)*'],
+    ['(a|b)', '', null], ['(a|b){2,5}', '', null], ['(a|bc)*', '', null], ['(a+|b)*', '', null], ['(a|^)*', '', null], ['[\\s\\S]*', '', null],
+    ['(?:[^<]|a)*', 'i', null], ['(?:\\W|a)*', 'iu', null], ['(?:[a\\]]|b)*', '', null], ['(?:[+-]|b)*', '', null],
+];
+
+/**
+ * ⑩ against the engine: every match of easeSource()'s pattern and of replaceUntil() has the same place, text and groups as
+ * the pattern's own, and a template gives the same text.
+ */
+export function fuzzBoost({ easeSource, lastStartOf, replaceUntil }, { seed, patterns }) {
+    for (const [source, flags, want] of EASED) {
+        const got = easeSource(source, flags);
+        if (got !== want) throw new Error(`easeSource(/${source}/${flags}) = ${got}, want ${want}`);
+    }
+    let state = seed;
+    const rand = () => {
+        state = (state + 0x6D2B79F5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (list) => list[Math.floor(rand() * list.length)];
+    const ONE = ['.', '\\n', '\\s', '\\S', '\\w', '\\W', '\\d', 'a', 'b', 'K', 'ſ', 'σ', '<', '>', '-', '😀', '\\]', '\\u0041', '\\r', '\\u2028', '\\.', '[ab]', '[a-c]', '[^<]', '[^a]', '[^>b]', '[+-]', '[^]', '[]'];
+    const CHARS = ['a', 'b', 'c', 'A', 'B', 'k', 'K', 'K', 's', 'S', 'ſ', 'σ', 'ς', 'Σ', '<', '>', '<t>', '</t>', '-', '+', ']', '.', '😀', '\ud83d', '\n', '\r', '\u2028', ' ', '1'];
+    const choice = () => pick(['(', '(?:', '(?<n>']) + Array.from({ length: 2 + Math.floor(rand() * 2) }, () => pick(ONE)).join('|') + ')';
+    const open = () => pick(['[\\s\\S]', '.', '\\w', '[^<]', choice(), '(?:a|bc)', '(?:a.)']) + pick(['*', '+', '*?', '+?', '{2,}']);
+    const part = () => pick([() => pick(CHARS).replace(/[-.+\]]/g, '\\$&').replace(/\n/g, '\\n'), () => '<t>', () => '<\\/t>', open, () => '(?:a|<t>)', () => '(?=' + pick(['a', '<t>', '$']) + ')', () => '(?<=' + pick(['a', '<t>']) + ')', () => pick(['$', '\\b', '^']), () => '(' + open() + ')?'])();
+    const all = (re, replace, str) => {
+        const log = [];
+        const out = replace(str, (...args) => { log.push(args); return '[' + args[0] + ']'; });
+        return JSON.stringify([out, log, replace(str, '<$&>')]);
+    };
+    const r = { seed, eased: 0, stopped: 0, matches: 0 };
+    for (let p = 0; p < patterns; p++) {
+        const source = (rand() < 0.6 ? open() : '') + Array.from({ length: 1 + Math.floor(rand() * 3) }, part).join('');
+        const flags = [...'gimsu'].filter(f => rand() < (f === 'g' ? 0.8 : 0.3)).join('');
+        let re;
+        try { re = new RegExp(source, flags); } catch { continue; }
+        const easedSource = easeSource(source, flags);
+        const eased = easedSource === null ? null : new RegExp(easedSource, flags);
+        const lastStart = lastStartOf(source, flags);
+        if (!eased && !lastStart) continue;
+        for (let k = 0; k < 16; k++) { // short texts: the engine's own run of (.|.|a)* is exponential in their length
+            const str = Array.from({ length: Math.floor(rand() * 8) }, () => pick(CHARS)).join('');
+            const want = all(re, (s, by) => s.replace(re, by), str);
+            if (want.includes('[[')) r.matches++;
+            if (eased) {
+                r.eased++;
+                const got = all(eased, (s, by) => s.replace(eased, by), str);
+                if (got !== want) throw new Error(`seed ${seed}: /${source}/${flags} as /${easedSource}/ on ${JSON.stringify(str)}: ${got}, want ${want}`);
+            }
+            if (lastStart) {
+                r.stopped++;
+                const got = all(re, (s, by) => replaceUntil(eased ?? re, s, by, lastStart(s)), str);
+                if (got !== want) throw new Error(`seed ${seed}: replaceUntil(/${source}/${flags}) on ${JSON.stringify(str)}: ${got}, want ${want}`);
+            }
+        }
+    }
+    if (r.eased < patterns / 2 || r.stopped < patterns / 2 || r.matches < patterns / 3) throw new Error('fuzzer too weak: ' + JSON.stringify(r));
+    return r;
+}

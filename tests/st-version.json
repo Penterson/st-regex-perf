@@ -2,7 +2,7 @@
     "release": {
         "repo": "SillyTavern/SillyTavern",
         "ref": "release",
-        "commit": "82b64a45c34facbc98ff4b9f33c067d3ccab6a17",
+        "commit": "210c84f12f8e44d4df1fda517a4f4135da458093",
         "files": [
             ".eslintrc.cjs",
             "public/lib/eventemitter.js",
@@ -20,7 +20,7 @@
     "staging": {
         "repo": "SillyTavern/SillyTavern",
         "ref": "staging",
-        "commit": "1bcdeee8f115be1d304ccdf5cd63d5bff69a089e",
+        "commit": "518013e2800aad1b61a842eae45aaa12acf7ff34",
         "files": [
             ".eslintrc.cjs",
             "public/lib/eventemitter.js",

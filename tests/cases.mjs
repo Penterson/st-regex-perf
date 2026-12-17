@@ -193,7 +193,7 @@ test('extra: ⑤ persisted display output refreshes when the message depth or a 
 
 // Words the Korean UI keeps in English: product and SillyTavern setting names, slash command verbs, data formats,
 // units, the test's script names.
-const EN_ALLOWED = /Regex Perf Kit(?: report)?|SillyTavern|MessageFormatter|IndexedDB|staging|regexperf|reset|text|json|csv|measure|\boff\b|JSON|CSV|Status card|Greedy|Nobody|Digits|status|nothing-here|\bms\b|\bMB\b|\bKB\b|\bST\b|{{(?:user|char|persona|group)}}|\bfuse\b|\bHTML\b|PerformanceObserver|dotAll|Chromium|regex|markdown|sanitize/g;
+const EN_ALLOWED = /Regex Perf Kit(?: report)?|SillyTavern|MessageFormatter|IndexedDB|staging|regexperf|reset|text|json|csv|measure|\boff\b|JSON|CSV|Status card|Greedy|Nobody|Digits|status|nothing-here|\bms\b|\bMB\b|\bKB\b|\bST\b|{{(?:user|char|persona|group)}}|\bfuse\b|\bHTML\b|PerformanceObserver|think|dotAll|Chromium|regex|markdown|sanitize/g;
 
 /** What the Korean panel must say (the plain-language wording of the panel redesign), as shown on screen. */
 const KO_PANEL = [
@@ -434,7 +434,7 @@ test('reset settings restores the defaults; open sections are remembered across 
     assert.deepEqual(r.changed, { prefilter: false, memoMaxEntries: 4, persistDbMaxMB: 2 });
     const features = { ...r.after };
     delete features.ui;
-    assert.deepEqual(features, { profiler: true, profilerSampling: false, timeReplacer: true, prefilter: true, memo: true, memoStatic: true, memoPostHoc: true, fastPath: true, fastPathStatic: true, htmlMemo: true, htmlMemoMaxEntries: 2000, htmlMemoMaxMB: 32, streamingIncremental: true, streamingParagraphCache: true, adaptive: true, frameStats: false, memoMaxEntries: 3000, memoMaxLen: 20000, memoMaxMB: 64, streamingSkip: true, streamingThrottle: false, streamingThrottleMs: 500, persist: true, persistMaxLen: 60000, persistDbMaxMB: 64, memoHashKeys: false, autoMeasure: false, loadHintMs: 3000, fuse: false, fuseLen: 20000, breaker: false, breakerMs: 500, breakerCount: 3, lint: true, listBadges: true, schema: 1 }, 'defaultSettings');
+    assert.deepEqual(features, { profiler: true, profilerSampling: false, timeReplacer: true, prefilter: true, memo: true, memoStatic: true, memoPostHoc: true, fastPath: true, fastPathStatic: true, htmlMemo: true, htmlMemoMaxEntries: 2000, htmlMemoMaxMB: 32, streamingIncremental: true, streamingParagraphCache: true, adaptive: true, frameStats: false, memoMaxEntries: 3000, memoMaxLen: 20000, memoMaxMB: 64, streamingSkip: true, streamingThrottle: false, streamingThrottleMs: 500, persist: true, persistMaxLen: 60000, persistDbMaxMB: 64, memoHashKeys: false, autoMeasure: false, loadHintMs: 3000, fuse: false, fuseLen: 20000, breaker: false, breakerMs: 500, breakerCount: 3, lint: true, listBadges: true, boost: true, schema: 1 }, 'defaultSettings');
     assert.deepEqual(r.controls, { prefilter: true, memoMaxEntries: '3000', persistDbMaxMB: '64' }, 'the controls follow');
     assert.ok(r.saved >= 1, 'saved');
     assert.equal(r.toast, 'Settings restored to their defaults.');
@@ -566,7 +566,7 @@ test('release hygiene: manifest version in the changelog, auto_update on, screen
 test('unchanged vs baseline: settings, controls, toggles, /regexperf and ⑤ clearing behave as before', async ({ each }) => {
     for (const locale of ['ko-kr', 'en']) {
         const r = await each('ux', null, { locale, variants: ['baseline', 'current'] });
-        const added = ['memoMaxMB', 'streamingThrottle', 'streamingThrottleMs', 'persistDbMaxMB', 'memoHashKeys', 'autoMeasure', 'loadHintMs', 'ui', 'fastPath', 'memoStatic', 'memoPostHoc', 'profilerSampling', 'timeReplacer', 'fuse', 'fuseLen', 'breaker', 'breakerMs', 'breakerCount', 'lint', 'listBadges', 'fastPathStatic', 'htmlMemo', 'htmlMemoMaxEntries', 'htmlMemoMaxMB', 'streamingIncremental', 'adaptive', 'frameStats', 'streamingParagraphCache', 'schema'];
+        const added = ['memoMaxMB', 'streamingThrottle', 'streamingThrottleMs', 'persistDbMaxMB', 'memoHashKeys', 'autoMeasure', 'loadHintMs', 'ui', 'fastPath', 'memoStatic', 'memoPostHoc', 'profilerSampling', 'timeReplacer', 'fuse', 'fuseLen', 'breaker', 'breakerMs', 'breakerCount', 'lint', 'listBadges', 'fastPathStatic', 'htmlMemo', 'htmlMemoMaxEntries', 'htmlMemoMaxMB', 'streamingIncremental', 'adaptive', 'frameStats', 'streamingParagraphCache', 'boost', 'schema'];
         assert.deepEqual(Object.keys(r.current.initial).filter(k => !added.includes(k)), Object.keys(r.baseline.initial));
         // ⑤ is on by default since it stores in IndexedDB instead of the chat file (0.5.0)
         for (const [k, v] of Object.entries(r.baseline.initial)) if (k !== 'persist') assert.equal(r.current.initial[k], v, `default ${k}`);
@@ -1710,4 +1710,47 @@ test('a SillyTavern whose regex engine cannot be patched: the extension loads, s
 test('in a narrow Regex list the cost chip is cut before the script\'s name, with its whole text in the tooltip', async ({ each }) => {
     assert.deepEqual((await each('narrowChips', { width: 215 }, { variants: ['current'] })).current, { nameCut: false, chipCut: true, title: true });
     assert.deepEqual((await each('narrowChips', { width: 400 }, { variants: ['current'] })).current, { nameCut: false, chipCut: false, title: true });
+});
+
+// ---- 0.7.0 ----
+
+test('⑤ follows SillyTavern\'s renames: what was stored under a chat\'s or a character\'s old name goes, another character\'s chat of the same name stays', async ({ each }) => {
+    const r = (await each('persistRenamed', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.before, { a: 2, b: 2, c: 2, group: 2 });
+    assert.deepEqual(r.after, { a: 0, b: 2, c: 0, group: 0 });
+});
+
+test('⑤ in a browser out of storage: the usage is what is stored, old rows make room, and with none left ⑤ says it cannot store', async ({ each }) => {
+    const r = (await each('persistQuota', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.before.shown, r.before.stored);
+    assert.ok(r.before.stored[0] >= 20); // the other tests' chats are in the same database
+    assert.deepEqual(r.full.shown, r.full.stored);
+    const left = r.full.stored[1] / r.before.stored[1];
+    assert.ok(left > 0 && left <= 0.5, `the older half of the stored results made room (${left} left)`);
+    assert.deepEqual(r.empty, { shown: [0, 0], stored: [0, 0], available: false });
+});
+
+test('SillyTavern\'s "clean" hook deletes the database and the settings, and nothing is stored after it', async ({ each }) => {
+    const r = (await each('cleanHook', null, { variants: ['current'] })).current;
+    assert.equal(r.rows, 2);
+    assert.ok(r.ms < 4000, `SillyTavern waits 5 s for a hook (${r.ms} ms)`);
+    assert.deepEqual(r.after, [false, false]);
+    assert.deepEqual(r.later, [false, false]);
+    assert.equal(r.shown, 'x <b>y</b>');
+});
+
+test('⑩ slow patterns: SillyTavern\'s own output in a fraction of the time, also where its engine would not come back', async ({ each }) => {
+    const none = (await each('boost', { slow: false }, { variants: ['none'] })).none;
+    const ours = (await each('boost', { slow: true }, { variants: ['current'] })).current;
+    const { stuck, ...out } = ours.out;
+    assert.deepEqual(out, none.out);
+    assert.equal(stuck, true);
+    assert.ok(ours.times.stuck < 200, `${ours.times.stuck} ms`);
+    assert.ok(ours.times.all < none.times.all / 5, `${ours.times.all} ms, ${none.times.all} ms without`);
+});
+
+test('⑩ switch: off, the pattern runs as written; on, ⑦ lets a pattern without risk left run and its badge says so', async ({ each }) => {
+    const r = (await each('boostPanel', null, { variants: ['current'] })).current;
+    assert.deepEqual(r.on, [true, { boosted: 1, fused: 0, badge: true, nested: false, line: true }]);
+    assert.deepEqual(r.off, [false, { boosted: 1, fused: 1, badge: false, nested: false, line: true }]);
 });

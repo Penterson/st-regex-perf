@@ -117,9 +117,17 @@ export async function launch() {
     };
 }
 
-/** Chrome for puppeteer: $CHROME_PATH, else google-chrome / chromium on PATH. */
+/** Chrome for puppeteer: $CHROME_PATH, else google-chrome / chromium on PATH; on Windows the installed Chrome or Edge. */
 function chromePath() {
     if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+    if (process.platform === 'win32') {
+        const { ProgramFiles, 'ProgramFiles(x86)': x86, LOCALAPPDATA } = process.env;
+        for (const app of ['Google\\Chrome\\Application\\chrome.exe', 'Microsoft\\Edge\\Application\\msedge.exe']) {
+            const p = [ProgramFiles, x86, LOCALAPPDATA].filter(Boolean).map(dir => join(dir, app)).find(existsSync);
+            if (p) return p;
+        }
+        throw new Error('Chrome not found: set CHROME_PATH');
+    }
     for (const name of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
         try {
             const p = execFileSync('which', [name], { encoding: 'utf8' }).trim();

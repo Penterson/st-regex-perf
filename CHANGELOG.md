@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0 — 2026-12-17
+
+Why this release: two common shapes of pattern still cost far more than they had to, up to a frozen page.
+
+### Speed
+
+- ⑩ Slow patterns: a pattern that begins with an unbounded repeat (`[\s\S]*<\/think>`) stops after the last place a match can begin at. On 8,000 characters after the last match it took 50.9 ms, and takes 0.01 ms; on 30,000, 565 ms and 0.03 ms.
+- ⑩ A repeated choice between single characters (`(.|\s)*`, `([^<]|\n)*`) runs as one character class. Where the rest of the pattern did not match, its time doubled with every character two branches can take. ⑦ no longer skips such a pattern, and its badge says that the risk is gone.
+
+### Fixes
+
+- ⑤ kept the results stored under a chat's, a group chat's or a character's old name after a rename, until the size limit pushed them out.
+- When the browser was out of storage, ⑤ counted results that were never written, and tried again at every render. The older half of the rows makes room now; with none left, results are kept in memory only and the panel says so.
+- SillyTavern's extension manager can clean up after the extension: its settings and ⑤'s database stayed in the browser.
+
+### Tests
+
+- A fuzzer compares ⑩ with the engine itself, match by match with places and groups. 5 new cases (178). The tests find Chrome or Edge on Windows by themselves, and the pinned SillyTavern commits are today's release and staging.
+
 ## 0.6.2 — 2026-12-16
 
 Why this release: a second full review, run against SillyTavern's own engine and its real markdown converter. It found a few more places where the result differed from SillyTavern's, costs that a long reply left behind, and advice in the panel that contradicted its own figures.

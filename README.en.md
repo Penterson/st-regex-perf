@@ -60,6 +60,7 @@ Numbers from the test harness (SillyTavern's real regex engine, a converter stan
 | ⑦ Fuse: skip very long inputs for risky patterns | OFF | A pattern the static analyzer flags for catastrophic backtracking is not run on inputs longer than the limit under Limits (20,000 characters); that text is shown as it is. Off by default, as it changes the result. |
 | ⑧ Circuit breaker | OFF | After the set number of runs over the set time (3 runs over 500 ms), the script is skipped for the rest of the session, with Undo and Open script in the toast and an `off` badge (click to undo) in the table. Undo, editing the script or turning ⑧ off lets it run again; after Undo and turning ⑧ off the chat is printed again. "Reset stats" leaves it off, and the runs of "Measure on this chat" do not count. The script itself is never changed. Off by default. |
 | ⑨ HTML cache | ON | When an unchanged message is rendered again, the HTML made last time (right after the markdown conversion, before sanitizing) is reused: regex scripts and markdown are both skipped, only the sanitizer runs. A message where the text, the display scripts, the name/persona/group values, the depth rules or a markdown-related setting changed is formatted again. A message matched by a script whose value can differ between renders (`{{random}}`, `{{getvar}}`, ...) is not stored. Memory only (2000 entries / 32 MB; 8 MB on devices reporting 2 GB, 16 MB at 4 GB); with ⑤ on, the HTML is saved in IndexedDB too. The key and the hit path are under [How it works](#how-it-works). |
+| ⑩ Slow patterns | ON | Runs two shapes of pattern that cost more than they need to in a faster way, with exactly the same result. One that begins with "anything", such as `[\s\S]*<\/think>`, stops where no further match can begin (50.9 ms → 0.01 ms on 8,000 characters). One that repeats a choice between characters, such as `(.\|\s)*`, runs as one character class, so it no longer freezes the page where the rest does not match. |
 
 ## Install
 
@@ -70,6 +71,10 @@ Numbers from the test harness (SillyTavern's real regex engine, a converter stan
 3. A **Regex Perf Kit** drawer appears at the bottom of the Extensions panel (🧩).
 
 Requires SillyTavern 1.15.0 or later (a regex engine with `RegexProvider`); the features that use the MessageFormatter hooks (⑤, ⑨, ④'s compromise mode, the name-macro options of ③ and ⑥) are available from 1.19.0, which introduced them, and their checkboxes are disabled below that. The UI is in Korean when SillyTavern's language is Korean, and in English otherwise; translations are one `locales/<locale>.json` file each, so another language is just another file.
+
+### Uninstall
+
+Tick "Also clean up extension data" when you delete the extension in SillyTavern's extension manager: its settings and ⑤'s database go too. Otherwise they stay in the browser.
 
 ## Use
 
@@ -178,6 +183,9 @@ No SillyTavern core file is modified.
 - The marker between the two HTML parts is taken out by this extension's own AFTER_MARKDOWN hook (order 0: the first to run unless another extension registered a hook of the same order earlier), which remembers where it was; the `DOMPurify.sanitize` wrapper splits there and sanitizes the tail only, reusing the finished part's sanitized HTML. If another hook changed the finished part, the whole HTML is sanitized. The first three split renders are compared with whole ones.
 - ⑤'s storage: one row per message in the `results` store of the IndexedDB database `regex_perf_kit`, keyed by the chat key (character avatar or group id + chat id) and the message's hash, length, placement and speaker; the row holds the whole ⑤/⑨ key, the HTML, the time stored and an estimated size. Rows written before 0.5.5 are deleted when their chat opens. The hooks are synchronous and SillyTavern prints a chat before it emits CHAT_CHANGED, so a chat's rows are read into memory as soon as the chat is known (when SillyTavern empties the chat view for the next one, if the new chat id is already set by then; else at the first display pass of the chat; and at CHAT_CHANGED) and the hooks look there only. `openCharacterChat` changes the chat id after it empties the view, so on that path the read usually starts at the first display pass: the first render after a switch is computed and the next one is served; stores reach memory at once and IndexedDB 200 ms later, in one transaction.
 - ⑤'s limit: over the size for all chats, a key cursor over an `[at, n]` index (no rows read) deletes the rows stored longest ago down to 90% of the limit.
+- ⑤ and renames: the rows stored under a chat's or a character's old name are deleted. When the browser is out of storage, the older half of the rows makes room; with none left, results are kept in memory only.
+- ⑩, stopping early: every match holds the fixed text ② looks for, so none can begin after its last occurrence. The engine alone tries again from each character after it, over the rest of the text: a cost that grows with the square of what is left. Used for patterns with the `g` flag where more than 256 characters are left.
+- ⑩, rewriting: only repeats whose branches are each a single character. Every branch takes one character, so the matches and groups are the same; where a class is not certain to match the same, the pattern stays as it is. The script itself is not changed, and ⑦ does not skip a pattern whose risk is gone this way.
 
 ## Caveats
 

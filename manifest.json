@@ -7,7 +7,10 @@
     "js": "index.js",
     "css": "style.css",
     "author": "readyforanothergame",
-    "version": "0.6.2",
+    "version": "0.7.0",
     "homePage": "https://github.com/Penterson/st-regex-perf",
-    "auto_update": true
+    "auto_update": true,
+    "hooks": {
+        "clean": "cleanUp"
+    }
 }

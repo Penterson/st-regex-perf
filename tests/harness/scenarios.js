@@ -534,7 +534,7 @@ export async function measure(h) {
 
 /** Per-row stopwatch: re-renders the chat without one script and shows the time it costs in the row; stats untouched. */
 export async function rowMeasure(h) {
-    applyProfile(h, { prefilter: false }); // the stopwatch keeps the prefilter as set: off, so the slow script really runs
+    applyProfile(h, { prefilter: false, boost: false }); // the stopwatch keeps ② and ⑩ as set: off, so the slow script really runs, and slowly
     await useScripts(h, [
         script({ scriptName: 'Slow', findRegex: slowRegex, replaceString: '', markdownOnly: true }),
         script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true }),
@@ -3799,4 +3799,132 @@ export async function narrowChips(h, { width }) {
     const name = list.querySelector('.regex_script_name');
     const chip = list.querySelector('.rpk-chip');
     return { nameCut: name.scrollWidth > name.clientWidth, chipCut: chip.scrollWidth > chip.clientWidth, title: chip.title.split('\n')[0] === chip.textContent };
+}
+
+// ---- 0.7.0 ----
+
+/** ⑤ and SillyTavern's renames: what a chat, a group chat and a character stored under the old name goes; another character's chat of the same name stays. */
+export async function persistRenamed(h) {
+    await useScripts(h, [boldScript()]);
+    const base = h.st.chatId;
+    const characters = ['a', 'b', 'c'].map(x => ({ avatar: `${x}-${base}.png`, name: 'Char' }));
+    const open = async (state) => {
+        h.st.setState({ characters, groupId: undefined, chat: [msg('one **a**'), msg('two **b**')], ...state });
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+        h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, i));
+        await settle(h);
+    };
+    await open({ this_chid: 0, chatId: 'talk-' + base });
+    await open({ this_chid: 1, chatId: 'talk-' + base });
+    await open({ this_chid: 2, chatId: 'other-' + base });
+    await open({ groupId: 'g-' + base, chatId: 'group-' + base });
+    await open({ this_chid: 1, chatId: 'last-' + base });
+    const counts = async () => {
+        const rows = await idbRows(h, { all: true });
+        const of = (key) => rows.filter(r => r.chat === key).length;
+        return { a: of(`c:a-${base}.png:talk-${base}`), b: of(`c:b-${base}.png:talk-${base}`), c: of(`c:c-${base}.png:other-${base}`), group: of(`g:g-${base}:group-${base}`) };
+    };
+    const before = await counts();
+    const { CHAT_RENAMED, CHARACTER_RENAMED } = h.event_types;
+    await h.eventSource.emit(CHAT_RENAMED, { avatarId: `a-${base}.png`, groupId: null, oldFileName: `talk-${base}.jsonl`, newFileName: 'new.jsonl' });
+    await h.eventSource.emit(CHAT_RENAMED, { avatarId: `b-${base}.png`, groupId: null, oldFileName: `talk-${base}.jsonl`, newFileName: `talk-${base}.jsonl` }); // the same name: nothing to drop
+    await h.eventSource.emit(CHAT_RENAMED, { avatarId: undefined, groupId: 'g-' + base, oldFileName: `group-${base}.jsonl`, newFileName: 'new.jsonl' });
+    await h.eventSource.emit(CHARACTER_RENAMED, `c-${base}.png`, `d-${base}.png`);
+    return { before, after: await counts() };
+}
+
+/** ⑤ in a browser out of storage: the writes fail with QuotaExceededError. The usage stays the sum of what is stored. */
+export async function persistQuota(h) {
+    await useScripts(h, [boldScript()]);
+    const render = async (id, n) => {
+        h.st.setState({ chatId: id + '-' + h.st.chatId, chat: Array.from({ length: n }, (_, i) => msg(`${id} ${i} **b**`)) });
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+        h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, i));
+        await settle(h);
+        await sleep(50);
+        const { dbRows, dbBytes, available } = (await json(h)).memo.persist;
+        const rows = await idbRows(h, { all: true });
+        return { shown: [dbRows, dbBytes], stored: [rows.length, rows.reduce((sum, r) => sum + r.n, 0)], available };
+    };
+    const { put } = IDBObjectStore.prototype;
+    const out = { before: await render('a', 20) };
+    IDBObjectStore.prototype.put = () => { throw new DOMException('full', 'QuotaExceededError'); };
+    try {
+        out.full = await render('b', 10);
+        for (let i = 0; i < 30 && out.empty?.available !== false; i++) out.empty = await render('c' + i, 2);
+    } finally {
+        IDBObjectStore.prototype.put = put;
+    }
+    return out;
+}
+
+/** SillyTavern's "clean" hook: the function manifest.json names deletes the database and the settings, and nothing is stored after it. */
+export async function cleanHook(h) {
+    await useScripts(h, [boldScript()]);
+    const render = (texts) => {
+        h.st.setState({ chat: texts.map(t => msg(t)) });
+        texts.forEach((t, i) => h.st.messageFormatting(t, 'Char', false, false, i));
+    };
+    render(['a **b**', 'c **d**']);
+    const rows = (await idbRows(h)).length;
+    render(['pending **e**']); // waiting for its flush when the hook runs
+    const base = `/scripts/extensions/third-party/${h.variant}/`;
+    const { hooks, js } = await (await fetch(base + 'manifest.json')).json();
+    const t0 = performance.now();
+    await (await import(base + js))[hooks.clean]();
+    const ms = performance.now() - t0;
+    const left = async () => [(await indexedDB.databases()).some(d => d.name === 'regex_perf_kit'), 'regex_perf_kit' in h.extension_settings];
+    for (let i = 0; i < 150 && (await left())[0]; i++) await sleep(100); // a page of the test before can still hold it
+    const after = await left();
+    render(['later **f**']);
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    await sleep(400);
+    return { ms, rows, after, later: await left(), shown: h.st.messageFormatting('x **y**', 'Char', false, false, 0) };
+}
+
+/** ⑩ through SillyTavern's engine: the output and the time of slow patterns on long texts, with and without the extension. */
+export async function boost(h, { slow }) {
+    const text = Array.from({ length: 120 }, (_, i) => `Line ${i} of "the" reply, with {braces} and words.`).join('\n');
+    const think = `<think>plan</think>\n<THINK>more</THINK>\n${text}`;
+    const scripts = {
+        all: script({ scriptName: 'All thinking', findRegex: '/[\\s\\S]*<\\/think>/g', replaceString: '' }),
+        fold: script({ scriptName: 'Fold', findRegex: '/([\\s\\S]*?)<\\/think>/gi', replaceString: '[$1|{{user}}]' }),
+        lines: script({ scriptName: 'Lines', findRegex: '/(?<t>\\w+) of/g', replaceString: '<b>$<t></b>', trimStrings: ['1'] }),
+        choice: script({ scriptName: 'Choice', findRegex: '/<a>(.|\\s)*?<\\/a>/g', replaceString: '($1)' }),
+    };
+    const out = {};
+    for (const [name, s] of Object.entries(scripts)) {
+        await useScripts(h, [s]);
+        const input = name === 'choice' ? `<a>${text}</a> x` : think;
+        out[name] = [0, 1, 2, 3, 4].map(k => h.engine.getRegexedString(input + k, P.AI)); // past ⑥'s checked runs
+    }
+    const times = {};
+    if (slow) { // closed nowhere after the opening tag: SillyTavern alone would not come back from (.|\s)*
+        await useScripts(h, [scripts.choice]);
+        const t0 = performance.now();
+        out.stuck = h.engine.getRegexedString(`</a> <a>${text}`, P.AI) === `</a> <a>${text}`;
+        times.stuck = performance.now() - t0;
+    }
+    await useScripts(h, [scripts.all]);
+    const t0 = performance.now();
+    for (let k = 0; k < 5; k++) h.engine.getRegexedString(`${think}${text}#${k}`, P.AI);
+    times.all = performance.now() - t0;
+    return { out, times };
+}
+
+/** ⑩'s switch, its figures, and what it does to ⑦ and the backtracking badge. */
+export async function boostPanel(h) {
+    applyProfile(h, { fuse: true, fuseLen: 1000, memo: false });
+    await useScripts(h, [script({ scriptName: 'Choice', findRegex: '/<a>(.|\\s)*?<\\/a>/g', replaceString: '($1)' }), script({ scriptName: 'Nested', findRegex: '/<b>(\\w+)+<\\/b>/g', replaceString: '$1' })]);
+    const input = `<a>${'word '.repeat(300)}</a><b>x</b>`;
+    const run = (k) => h.engine.getRegexedString(input + k, P.AI).startsWith('(');
+    const read = async () => {
+        const root = panel(true);
+        const row = (await json(h)).rows.find(r => r.name === 'Choice');
+        return { boosted: row.boostedRuns, fused: row.fused, badge: /equivalent form/.test(rowOf(root, 'Choice').innerHTML), nested: /equivalent form/.test(rowOf(root, 'Nested').innerHTML), line: /slow patterns: \d+ runs/.test(root.querySelector('#rpk_summary').textContent) };
+    };
+    const out = { on: [run(1), await read()] };
+    setControl(panel(), 'rpk_boost', false);
+    out.off = [run(2), await read()];
+    return out;
 }

@@ -1,7 +1,7 @@
 // extractNeedle(): hand-checked cases plus the differential fuzzer (tests/harness/needle-fuzz.js) in Node.
 // The browser suite runs the same checks in Chrome. FUZZ_SEED / FUZZ_PATTERNS override the defaults.
 import { register } from 'node:module';
-import { CASES, fuzz, runCases } from './harness/needle-fuzz.js';
+import { CASES, EASED, fuzz, fuzzBoost, runCases } from './harness/needle-fuzz.js';
 
 // index.js imports SillyTavern modules by relative path and reads getContext() at load: stub both.
 register('data:text/javascript,' + encodeURIComponent(`
@@ -23,7 +23,7 @@ globalThis.SillyTavern = {
         addLocaleData() { },
     }),
 };
-const { extractNeedle, buildTemplate, analyzeRedos } = await import('../index.js');
+const { extractNeedle, buildTemplate, analyzeRedos, ...rest } = await import('../index.js');
 
 const cases = runCases(extractNeedle, buildTemplate, analyzeRedos);
 console.log(`  ok  ${cases.checked} hand-checked cases` + (cases.unsupported.length ? ` (${cases.unsupported.length} of ${CASES.length} need a newer V8: ${cases.unsupported.join(' ')})` : ''));
@@ -31,3 +31,6 @@ console.log(`  ok  ${cases.checked} hand-checked cases` + (cases.unsupported.len
 const seed = Number(process.env.FUZZ_SEED ?? Math.floor(Math.random() * 2 ** 31));
 const r = fuzz(extractNeedle, { seed, patterns: Number(process.env.FUZZ_PATTERNS ?? 40000) });
 console.log(`  ok  fuzz seed ${r.seed}: ${r.valid} valid patterns, ${r.skips} prefilter skips (${r.lenSkips} by length, ${r.andSkips} by a mandatory term), ${r.matched} matches, no skipped match`);
+
+const b = fuzzBoost(rest, { seed, patterns: Number(process.env.FUZZ_PATTERNS ?? 40000) });
+console.log(`  ok  ⑩ ${EASED.length} hand-checked cases; fuzz: ${b.eased} runs of a rewritten pattern and ${b.stopped} stopped early, ${b.matches} with matches, all as the engine's own`);
