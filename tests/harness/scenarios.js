@@ -2118,9 +2118,10 @@ export async function abandonedStarts(h) {
 /** ① with adaptive sampling (1 run in 64 timed): a script that matches now and then is not reported as never matching. */
 export async function adaptiveMatches(h) {
     h.st.setConverter('para');
-    await useScripts(h, [script({ scriptName: 'Phone numbers', findRegex: '/\\d{7}/g', replaceString: '[number]', markdownOnly: true })]);
-    applyProfile(h, { htmlMemo: false, memo: false, persist: false });
-    const body = ('**bold** and more text, "quoted" too.\n\n').repeat(240);
+    await useScripts(h, [script({ scriptName: 'Phone numbers', findRegex: '/call \\d{7}/g', replaceString: '[number]', markdownOnly: true })]);
+    // ② off, so the script runs on every message; its literal and the long messages keep the regex stage far under the 2% limit on any machine
+    applyProfile(h, { htmlMemo: false, memo: false, persist: false, prefilter: false });
+    const body = ('**bold** and more text, "quoted" too.\n\n').repeat(960);
     const renderAll = () => h.st.chat.forEach((x, i) => h.st.messageFormatting(x.mes, x.name, false, false, i));
     h.st.setState({ chat: Array.from({ length: 70 }, (_, i) => msg(`${i} ${body}`)) });
     renderAll();
