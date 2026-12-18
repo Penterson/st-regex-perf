@@ -679,6 +679,7 @@ export async function chatOpen(h) {
     const second = { hints: hints(), measures: measures() };
     box.checked = true;
     box.dispatchEvent(new Event('change'));
+    h.st.setState({ chatId: h.st.chatId + '-next' }); // auto-measure is for a chat opened, not the same one printed again
     await open();
     await sleep(700);
     const auto = { hints: hints(), measures: measures(), shown: root.querySelector('#rpk_measure_result').textContent, setting: h.extension_settings.regex_perf_kit.autoMeasure };
@@ -1443,6 +1444,7 @@ export async function lintRules(h) {
     const outs = [];
     for (let i = 0; i < 3; i++) outs.push(h.engine.getRegexedString(`foo foo foo ${i}`, P.AI)); // distinct inputs: ③ must not serve them
     outs.push(h.engine.getRegexedString('xy dup', P.AI));
+    for (let i = 0; i < 20; i++) h.engine.getRegexedString(`a line ${i}\nand the next`, P.AI); // Esc never finds a backslash
     const root = panel(true);
     const rows = [...root.querySelectorAll('#rpk_lint_list li[data-rule]')].map(li => ({ rule: li.dataset.rule, script: li.dataset.script, fix: li.querySelector('.rpk-fix')?.textContent ?? null }));
     // SillyTavern's own .menu_button rule (public/style.css): width: min-content wraps a label with a space ("Add g",
@@ -2174,7 +2176,7 @@ export async function drawerKeepsSaves(h) {
     row.find('.regex-toggle-on').on('click', () => row.find('.disable_regex').prop('checked', true).trigger('input'));
     row.find('.regex-toggle-off').on('click', () => row.find('.disable_regex').prop('checked', false).trigger('input'));
     $('#saved_regex_scripts').append(row);
-    h.engine.getRegexedString('a\\nb', P.AI);
+    for (let i = 0; i < 20; i++) h.engine.getRegexedString(`a\nb ${i}`, P.AI); // a newline, no backslash: never matched
     panel(true).querySelector('li[data-rule="double-escape"] .rpk-fix').click(); // confirmed in its popup at once here
     await sleep(30);
     const fixed = h.extension_settings.regex[0].findRegex;
@@ -3402,6 +3404,7 @@ export async function lintKeepsPatterns(h) {
         script({ scriptName: 'Same, typed', findRegex: 'Ann', replaceString: 'M$3', markdownOnly: true }),
     ]);
     for (let i = 0; i < 4; i++) h.engine.getRegexedString(`${i} Ann and Ann`, P.AI, { isMarkdown: true });
+    for (let i = 0; i < 20; i++) h.engine.getRegexedString(`a\\ and c\nd ${i}`, P.AI); // neither pattern finds what it is written for
     const lint = (await json(h)).lint.map(({ script: name, rule, fixable }) => ({ name, rule, fixable }));
     const root = panel(true);
     root.querySelector('li[data-script="JSON copy"] .rpk-fix').click();
@@ -3709,7 +3712,7 @@ export async function breakerState(h) {
     await new Promise(ok => { link.onload = link.onerror = ok; });
     const toast = document.createElement('div');
     toast.id = 'toast-container';
-    toast.innerHTML = h.toasts.at(-1)[1];
+    toast.innerHTML = h.toasts.findLast(([, m]) => m.includes('rpk-undo'))[1];
     document.body.append(toast);
     const undo = toast.querySelector('.rpk-undo');
     out.control = [undo.tabIndex, getComputedStyle(undo).textDecorationLine, getComputedStyle(undo).cursor];
@@ -3928,4 +3931,258 @@ export async function boostPanel(h) {
     setControl(panel(), 'rpk_boost', false);
     out.off = [run(2), await read()];
     return out;
+}
+
+// ---- 0.8.0: what the code review of 0.7.0 found ----
+
+const tick = () => sleep(0);
+/** Renders chat[i] for display as SillyTavern does. */
+const show = (h, i) => h.st.messageFormatting(h.st.chat[i].mes, h.st.chat[i].name, false, false, i);
+
+/**
+ * A RAW find pattern with {{persona}} compiles to another script's pattern after a persona change: each script keeps its
+ * own replacement (③ and ⑥ were keyed by the pattern alone).
+ */
+export async function personaCollision(h, profile) {
+    if (profile) applyProfile(h, profile);
+    h.st.power_user.persona_description = 'dog';
+    h.st.setState({ name1: 'Ann', name2: 'Char', chat: [msg('hello'), msg('my cat'), msg('a cat b')] });
+    await useScripts(h, [
+        script({ scriptName: 'A', findRegex: '/{{persona}}/g', replaceString: 'PET', substituteRegex: 1, markdownOnly: true }),
+        script({ scriptName: 'B', findRegex: '/cat/g', replaceString: 'FELINE', markdownOnly: true }),
+    ]);
+    const outs = [];
+    for (let k = 0; k < 4; k++) outs.push(show(h, 1));
+    await tick();
+    h.st.power_user.persona_description = 'cat';
+    outs.push(show(h, 1), show(h, 2));
+    await tick();
+    outs.push(show(h, 1), show(h, 2));
+    return outs;
+}
+
+/** {{persona}} in a replacement, and the persona description gains a {{random}}: every render rolls again. */
+export async function personaTurnsVolatile(h, { profile, replaceString }) {
+    if (profile) applyProfile(h, profile);
+    h.st.power_user.persona_description = 'calm';
+    h.st.reseed();
+    h.st.setState({ name1: 'Ann', name2: 'Char', chat: [msg('hello'), msg('say X now')] });
+    await useScripts(h, [script({ scriptName: 'R', findRegex: '/X/g', replaceString, markdownOnly: true })]);
+    const outs = [show(h, 1)];
+    await tick();
+    h.st.power_user.persona_description = 'mood {{random::a::b::c}}';
+    for (let k = 0; k < 4; k++) {
+        outs.push(show(h, 1));
+        await tick();
+    }
+    return outs;
+}
+
+/**
+ * A find pattern with {{random}} compiles to another pattern on every run, here now and then to a fixed script's pattern
+ * (the harness's rolls take turns); the two run on different placements: each keeps its own replacement whatever the roll.
+ */
+export async function randomFindCollision(h) {
+    h.st.reseed();
+    await useScripts(h, [
+        script({ scriptName: 'Rnd', findRegex: '/{{random::a::b}}/g', replaceString: '[R]', substituteRegex: 1, placement: [P.AI] }),
+        script({ scriptName: 'Fixed', findRegex: '/b/g', replaceString: '[F]', placement: [P.USER] }),
+    ]);
+    const outs = { user: [], ai: [] };
+    for (let k = 0; k < 4; k++) {
+        outs.user.push(h.engine.getRegexedString('a b', P.USER));
+        outs.ai.push(h.engine.getRegexedString('a b', P.AI), h.engine.getRegexedString('a b', P.AI));
+    }
+    return outs;
+}
+
+/** Patterns the analysers once read wrongly: ⑩ inside modifier groups, long brace quantifiers, deep nesting, odd trim strings. */
+export async function analyserEdges(h) {
+    applyProfile(h, { memo: false });
+    const cases = [
+        ['/<think>(?s:(.|\\n)*?)<\\/think>/g', '<think>a\r\nb</think> rest', '[T]'],
+        ['/(?s:(.|a)+)/g', 'x\ny', '[$1]'],
+        ['/(?i:([^b]|B)*)c/g', 'xbc', '[$1]'],
+        ['/ab{0,99999999999999999999999}c/g', 'ac abc', '[Q]'],
+        ['/' + '(?:'.repeat(1500) + 'a' + ')'.repeat(1500) + '/g', 'a b a', '[D]'],
+    ];
+    const out = [];
+    for (const [findRegex, text, replaceString] of cases) {
+        await useScripts(h, [script({ findRegex, replaceString })]);
+        out.push(h.engine.getRegexedString(text, P.AI), h.engine.getRegexedString(text + ' ', P.AI));
+    }
+    await useScripts(h, [script({ findRegex: '/\\[(.*?)\\]/g', replaceString: '<$1>', trimStrings: [null, 0, 'b'] })]);
+    for (let k = 0; k < 5; k++) out.push(h.engine.getRegexedString(`[a null 0 b] ${k}`, P.AI));
+    return { out, faults: (await json(h))?.faults.count ?? null };
+}
+
+/** A legacy marker split around a group (<us$1 with "er>") becomes the user's name: after a rename, the new one. */
+export async function splitMarker(h, profile) {
+    if (profile) applyProfile(h, profile);
+    h.st.setState({ name1: 'Ann', name2: 'Char', chat: [msg('hi Xer> there')] });
+    await useScripts(h, [script({ findRegex: '/X(er>)/g', replaceString: '<us$1', markdownOnly: true })]);
+    const outs = [show(h, 0), show(h, 0)];
+    await tick();
+    h.st.setState({ name1: 'Bob' });
+    outs.push(show(h, 0), show(h, 0));
+    return outs;
+}
+
+/** Another extension's AFTER_REGEX hook ordered before 0: a ⑤ text result served again gets its change once, not twice. */
+export async function hookBeforeOurs(h) {
+    applyProfile(h, { htmlMemo: false, persist: true });
+    h.MessageFormatter.addHook((mes) => mes + '!', { stage: h.MessageFormatter.stage.AFTER_REGEX, order: -1 });
+    await useScripts(h, [script({ findRegex: '/a/g', replaceString: 'b', markdownOnly: true })]);
+    h.st.setState({ chat: [msg('a')] });
+    const outs = [show(h, 0)];
+    await settle(h);
+    outs.push(show(h, 0), show(h, 0));
+    return outs;
+}
+
+/** A script that never matches, on a text with escaped braces: still a candidate to turn off (∅). */
+export async function neverMatchedEscaped(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false });
+    h.st.setState({ chat: [msg('hello'), msg('a cat \\{y\\}')] });
+    await useScripts(h, [script({ scriptName: 'Never', findRegex: '/cat\\d/g', replaceString: 'X', markdownOnly: true })]);
+    for (let k = 0; k < 25; k++) show(h, 1);
+    const report = await json(h);
+    return { matched: report.rows.find(r => r.name === 'Never').matched, candidate: report.candidatesToDisable?.includes('Never') ?? null };
+}
+
+/** "Double escapes": not for a pattern that does find a backslash and an n; for one that never matched, with its fix. */
+export async function doubleEscapeLint(h) {
+    await useScripts(h, [
+        script({ scriptName: 'Literal n', findRegex: '/\\\\n/g', replaceString: '\n' }),
+        script({ scriptName: 'Copied', findRegex: '/\\\\d+ apples/g', replaceString: 'some apples' }),
+    ]);
+    for (let k = 0; k < 25; k++) h.engine.getRegexedString(`line one\\nline ${k} with 3 apples`, P.AI);
+    const root = panel(true);
+    return [...root.querySelectorAll('#rpk_lint_list li[data-rule="double-escape"]')].map(li => ({ script: li.dataset.script, fix: !!li.querySelector('.rpk-fix') }));
+}
+
+/** The CSV keeps a script name a spreadsheet would run as a formula as text. */
+export async function csvFormula(h) {
+    await useScripts(h, [script({ scriptName: '=HYPERLINK("x")', findRegex: '/a/g', replaceString: 'b' }), script({ scriptName: 'plain', findRegex: '/c/g', replaceString: 'd' })]);
+    h.engine.getRegexedString('a c', P.AI);
+    const csv = String(await h.commands.regexperf.callback({}, 'csv'));
+    return csv.split('\n').slice(1).map(line => line.split(',')[1]);
+}
+
+/** What /regexperf typed in the chat box shows: SillyTavern drops a command's result there, so outcomes are toasts. */
+export async function slashToasts(h) {
+    await useScripts(h, [script({ scriptName: 'Only', findRegex: '/a/g', replaceString: 'b' })]);
+    h.engine.getRegexedString('a', P.AI);
+    const before = h.toasts.length;
+    const call = (arg) => h.commands.regexperf.callback({}, arg);
+    await call('reset');
+    await call('off nothing-like-it');
+    await call('mesure');
+    return { toasts: h.toasts.slice(before).map(([, m]) => m), usage: h.commands.regexperf.unnamedArgumentList?.[0]?.description ?? null };
+}
+
+/** "Measure automatically when a chat opens": once per opened chat, not on every reload of the same chat. */
+export async function autoMeasureOnce(h) {
+    await useScripts(h, [script({ findRegex: '/a/g', replaceString: 'b', markdownOnly: true })]);
+    applyProfile(h, { autoMeasure: true });
+    h.st.setState({ chatId: 'one', chat: [msg('a'), msg('a a')] });
+    const measures = () => h.toasts.filter(([, m]) => m.startsWith('This chat')).length;
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    await sleep(900);
+    const first = measures();
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED); // the same chat printed again (a script toggled)
+    await sleep(900);
+    const reload = measures();
+    h.st.setState({ chatId: 'two' });
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    await sleep(900);
+    return { first, reload, other: measures() };
+}
+
+// ---- 0.8.0: features ----
+
+/**
+ * A prompt as SillyTavern's Generate() builds it: every message through the prompt scripts, with its depth (and
+ * reasoning, for the AI's), in one synchronous stretch.
+ */
+function buildPrompt(h) {
+    const chat = h.st.chat;
+    return chat.map((m, i) => h.engine.getRegexedString(m.mes, m.is_user ? P.USER : P.AI, { isPrompt: true, depth: chat.length - i - 1 }));
+}
+
+/**
+ * Feature 1: prompt scripts whose replacement uses {{user}} {{char}} {{persona}} {{group}} are cached and templated for
+ * prompts too: outputs as SillyTavern's, a rename or another persona takes effect, a trim string's {{char}} (a /sendas
+ * name there) is never assumed.
+ */
+export async function promptStatic(h, profile) {
+    if (profile) applyProfile(h, profile);
+    h.st.power_user.persona_description = 'a calm person';
+    h.st.setState({ name1: 'Ann', name2: 'Char', chat: Array.from({ length: 40 }, (_, i) => msg(`${i} <tag>hello</tag> and <me> here`, { is_user: i % 2 === 1 })) });
+    await useScripts(h, [
+        script({ scriptName: 'Tag', findRegex: '/<tag>(.*?)<\\/tag>/g', replaceString: '[{{char}} says $1]', promptOnly: true, placement: [P.USER, P.AI] }),
+        script({ scriptName: 'Me', findRegex: '/<me>/g', replaceString: '{{user}} ({{persona}})', promptOnly: true, placement: [P.USER, P.AI] }),
+        script({ scriptName: 'Trim', findRegex: '/\\[(.*?)\\]/g', replaceString: '<$1>', trimStrings: ['{{char}}'], placement: [P.SLASH] }),
+    ]);
+    const out = {};
+    out.first = buildPrompt(h);
+    await tick();
+    out.runs = executionsBySource(() => { out.second = buildPrompt(h); }); // the next reply: the same messages
+    await tick();
+    h.st.setState({ name2: 'Dora' });
+    out.renamed = buildPrompt(h);
+    await tick();
+    h.st.power_user.persona_description = 'a loud person';
+    out.persona = buildPrompt(h);
+    await tick();
+    out.sendas = ['Zed', 'Char', 'Zed'].map(name => h.engine.getRegexedString('say [Zed and Char]', P.SLASH, { characterOverride: name }));
+    return out;
+}
+
+
+/** Feature 2: the last reply's prompt and save, in the JSON, the text report and the summary; the next reply starts over. */
+export async function promptPrep(h) {
+    h.st.setState({ name1: 'Ann', name2: 'Char', chat: Array.from({ length: 30 }, (_, i) => msg(`${i} <tag>hello</tag> plain`, { is_user: i % 2 === 1 })) });
+    await useScripts(h, [
+        script({ scriptName: 'Tag', findRegex: '/<tag>(.*?)<\\/tag>/g', replaceString: '[{{char}} says $1]', promptOnly: true, placement: [P.USER, P.AI] }),
+        script({ scriptName: 'Absent', findRegex: '/<nothing>/g', replaceString: '', promptOnly: true, placement: [P.USER, P.AI] }),
+    ]);
+    const before = (await json(h)).generation;
+    const reply = async () => {
+        await generationStart(h);
+        buildPrompt(h);
+        await generationEnd(h);
+        return (await json(h)).generation;
+    };
+    const first = await reply();
+    const second = await reply();
+    const text = await report(h);
+    const summary = panel(true).querySelector('#rpk_summary').textContent;
+    return { before, first, second, text: text.split('\n').find(l => l.startsWith('Last reply')) ?? null, summary: summary.includes('Last reply\'s prompt and save') };
+}
+
+/**
+ * Feature 3: opening a character's chat checks its scripts, allowed or not yet: a toast names a pattern with an
+ * exponential backtracking risk ⑩ does not remove and one that does not compile; once per character and session.
+ */
+export async function cardCheck(h, opts) {
+    const on = opts?.on ?? true;
+    if (!on) applyProfile(h, { cardCheck: false });
+    const card = [
+        script({ scriptName: 'Words', findRegex: '/(\\w+\\s?)+$/g', replaceString: 'x' }),
+        script({ scriptName: 'Broken', findRegex: '/(/g', replaceString: 'x' }),
+        script({ scriptName: 'Choice', findRegex: '/<a>(.|\\s)*<\\/a>/g', replaceString: 'x' }), // ⑩ removes its risk
+        script({ scriptName: 'Fine', findRegex: '/<b>/g', replaceString: 'x' }),
+    ];
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'card.png', name: 'Carda', data: { extensions: { regex_scripts: card } } }] });
+    h.extension_settings.character_allowed_regex = [];
+    const before = h.toasts.length;
+    await useScripts(h, []); // SillyTavern prints the chat: the first CHAT_CHANGED of this character
+    const open = async (id) => {
+        h.st.setState({ chatId: id });
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    };
+    await open('card-1');
+    await open('card-2'); // another chat of the same character: told already
+    return h.toasts.slice(before).map(([kind, m]) => `${kind}: ${m}`);
 }

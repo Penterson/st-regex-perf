@@ -258,7 +258,7 @@
 }
 
 .regex-perf-kit .rpk-table th.rpk-sorted {
-    opacity: 1;
+    color: var(--SmartThemeBodyColor, #fff);
 }
 
 .regex-perf-kit .rpk-table-wrap {
@@ -280,9 +280,10 @@
     border-bottom: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 12%, transparent);
 }
 
+/* dimmed by the text colour, not opacity: opacity would let the rows show through the sticky title's background */
 .regex-perf-kit .rpk-table th {
     font-weight: 500;
-    opacity: 0.7;
+    color: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 70%, transparent);
 }
 
 .regex-perf-kit .rpk-table thead th {
@@ -292,7 +293,7 @@
     backdrop-filter: blur(12px); /* a theme's tint can be see-through: the rows below would show in the title */
 }
 
-.regex-perf-kit .rpk-table th[title] {
+.regex-perf-kit .rpk-table th[title]:not(.rpk-sortable) {
     cursor: help;
 }
 
@@ -388,6 +389,16 @@
 
     .regex-perf-kit .rpk-table td.rpk-col-name {
         max-width: 150px;
+    }
+
+    /* a sticky cell keeps its background opaque: a past script's name is dimmed by colour */
+    .regex-perf-kit .rpk-past td.rpk-col-name {
+        opacity: 1;
+        color: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 55%, transparent);
+    }
+
+    .regex-perf-kit .rpk-past td.rpk-col-name > * {
+        opacity: 0.55;
     }
 }
 

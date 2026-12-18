@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.8.0 — 2026-12-18
+
+Why this release: a third full review, by four reviewers reading the code fresh, found results that could differ from SillyTavern's in rarer setups; and the prompt SillyTavern builds for every reply still ran the name-macro scripts on every message.
+
+### Speed
+
+- ③ and ⑥ cover the scripts whose replacement uses `{{user}}`, `{{char}}`, `{{persona}}` or `{{group}}` outside display renders too: the prompt of every reply, world info, a saved message. In a long chat the "Alter Outgoing Prompt" scripts are not computed again from the second reply on: 400 messages, two such scripts, 13.2 ms → 1.0 ms per prompt. A trim string with one of these macros stays out (its `{{char}}` can be a `/sendas` name there).
+
+### Measurements
+
+- The summary, the text report and the JSON (`generation`) show the last reply's prompt and save: the regex time and runs, what ② and ③ avoided, and the slowest script.
+- The estimated time saved valued every run ⑤, ⑨ or ④ stood in for at the script's average run, though ② would have skipped most of them: they count with the share that ran.
+- Sampling timed every 8th (64th) run: a script that alternates between two kinds of input (a reply's reasoning and its body) was timed on one kind only. The timed runs are spread by the golden ratio.
+- A text with escaped braces could mark a script that never matched as matched, which hid it from the "never matched" advice. ⑩'s search for the last start and ④'s check against a full run are counted where they belong (the first in the run, the second not).
+
+### Results
+
+- A find pattern with a macro (`{{persona}}`, `{{random}}`, `{{getvar}}`) that compiled to another script's pattern got that script's replacement from ③ or ⑥. A pattern with names only is read again when the persona or the group changes, not only after a rename; one whose value changes per run keeps nothing for the scripts it can collide with.
+- A persona description that gained `{{random}}` or `{{time}}` while the page was open kept the first value for `{{persona}}` in replacements.
+- ⑩ rewrote repeated choices inside a modifier group (`(?s:(.|\n)*?)`, `(?i:…)`) with the pattern's own flags: 77 of 12,000 random patterns of that kind gave another result.
+- A brace quantifier longer than 24 characters was read as text, so ② could skip a script that matches. A pattern nested deeper than the analysers' stack stopped the extension after 20 errors; it runs unanalysed now.
+- A legacy marker split around a group (`<us$1` with "er>") kept the old name in ③ after a rename while ⑥ was off. A trim string that is not text (an edited or imported script) gave another result on ⑥.
+- Another extension's AFTER_REGEX hook ordered before 0 was applied twice to a ⑤ text served again. The extension's hooks sit at the stage boundaries now (BEFORE_REGEX the last, AFTER_REGEX and AFTER_MARKDOWN the first), and turning an extension on or off makes ⑤ and ⑨ results again. "Show names" is no longer part of their key (it applies after them), and a result format number is.
+
+### Use
+
+- A character's scripts are checked when its chat opens, also before they are allowed: a toast names a pattern with an exponential backtracking risk ⑩ does not remove and one that does not compile, once per character in a session (Limits, on by default).
+- `/regexperf reset`, `measure` and `off` typed in the chat box showed nothing: SillyTavern drops a command's result there. The outcome is a toast too, and an unknown argument says so instead of opening the report. The argument help showed "off" without its `<script name>`.
+- "Measure automatically when a chat opens" measured again whenever a script was toggled or edited (SillyTavern prints the chat again); now only when another chat opens.
+- Lint "double escapes" offered to "fix" `/\\n/g`, a common script that turns a `\n` written as text into a line break. It is shown only for a pattern that never matched in 20 messages.
+- A CSV cell starting with `=`, `+`, `-` or `@` (a script name from a card) is kept as text, not run as a spreadsheet formula.
+- The table's sticky header let the rows show through, a sortable column showed the help cursor, keyboard focus could move to another script's button after a redraw, and a cost chip kept an edited pattern's old cost.
+
+### Tests
+
+- 20 new cases (198). 13 of the 15 for the fixes fail on 0.7.0; the other two cover a profile where 0.7.0 already gave the right result.
+
 ## 0.7.0 — 2026-12-17
 
 Why this release: two common shapes of pattern still cost far more than they had to, up to a frozen page.
