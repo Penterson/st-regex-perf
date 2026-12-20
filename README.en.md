@@ -34,7 +34,7 @@ Numbers from the test harness (SillyTavern's real regex engine, a converter stan
 | Scenario | No extension | This extension |
 |---|---|---|
 | First render of the chat (cold, measured at 0.3.0) | 58.6 ms | 31.8 ms |
-| Re-render of the same chat (warm) | 57.9 ms | **27.7 ms** (−52%, `tests/bench-baseline.json`) |
+| Re-render of the same chat (warm) | 54.0 ms | **18.4 ms** (−66%, `tests/bench-baseline.json`) |
 | Save path, 1500 distinct inputs | 1.3 ms | 2.4 ms (+0.7 µs per input) |
 
 ## Features

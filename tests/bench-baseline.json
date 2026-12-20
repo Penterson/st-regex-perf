@@ -1,9 +1,9 @@
 {
-    "warmRatio": 0.478,
-    "warmMs": 27.7,
-    "noneWarmMs": 57.9,
+    "warmRatio": 0.341,
+    "warmMs": 18.4,
+    "noneWarmMs": 54,
     "reps": 11,
     "stRef": "staging",
-    "commit": "9ab4090",
-    "date": "2026-11-07"
+    "commit": "02245c1",
+    "date": "2026-12-20"
 }
