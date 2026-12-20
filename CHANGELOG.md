@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.11.0 — 2026-12-20
+
+Why this release: editing a display script, renaming or changing a markdown setting makes every message's ⑨ key new, and SillyTavern prints the whole chat again. With the sanitized HTML reused since 0.10.0, showdown converting every message again was most of what that reprint cost, though most messages come out of the regex scripts as before.
+
+### Speed
+
+- ⑨ "Also reuse the markdown conversion" (on by default): the conversion of a text is kept with ⑨'s HTML, within ⑨'s limits, under a key of the text, the converter and every change made to it through its API, and the markdown settings. Only the messages whose text changed are converted again. A chat of 100 messages printed again after an edit that changes 10 of them, with the real showdown and DOMPurify: 179 ms without the extension, 93 ms with 0.10.0, 35 ms now.
+- Checked like the sanitized HTML: the first three conversions served in a session and 1 in 64 after are converted again and compared; one difference (a showdown extension reading state of its own) turns it off for the session, with a console warning. Nothing is kept while SillyTavern's "Non-markdown strings" hold a macro, which its exclusion extension evaluates on every call.
+
+### Tests
+
+- 1 new case (205). The converter stand-in of the harness takes extensions.
+
 ## 0.10.0 — 2026-12-20
 
 Why this release: measured with the real showdown and DOMPurify instead of the harness's stand-ins, 87% of a chat reopened from ⑤ was DOMPurify, which this extension had left to run on every render.

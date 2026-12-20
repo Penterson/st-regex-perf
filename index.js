@@ -67,6 +67,7 @@ const SETTINGS = {
     breakerCount: { def: 3, min: 1, max: 100 },
     htmlMemo: { def: true, hooks: true }, // ⑨
     sanitizeMemo: { def: true, hooks: true, under: 'htmlMemo' }, // ⑨ also the sanitized HTML (and ⑤ saves it)
+    markdownMemo: { def: true, hooks: true, under: 'htmlMemo' }, // ⑨ also the markdown conversion of a text (after the regex scripts)
     htmlMemoMaxEntries: { def: 2000, min: 0, max: 1e6 },
     htmlMemoMaxMB: { def: byMemory(8, 16, 32), min: 0, max: 4096 },
     boost: { def: true }, // ⑩
@@ -1991,6 +1992,8 @@ const pipe = {
     paraHits: 0, // of those, renders that reused the finished paragraphs' HTML
     paraFallbacks: 0, // messages whose split render differed from a whole one
     sanHits: 0, // ⑨ renders whose sanitizing was served from a kept result
+    mdHits: 0, // ⑨ renders whose markdown conversion was served from a kept result
+    mdFallbacks: 0, // kept conversions that differed from the converter's own (the cache is off for the session after one)
     sanFallbacks: 0, // kept sanitized HTML that differed from DOMPurify's own (the cache is off for the session after one)
     loadMs: 0, // how long opening the chat rendered (the burst that ended at the last CHAT_CHANGED)
 };
@@ -2179,6 +2182,66 @@ let adaptiveLight = false;
 
 const MAKE_HTML_WRAPPED = Symbol('rpk.makeHtml');
 let showdownWrapped = false; // the converter in use is wrapped (in the JSON report)
+
+// ⑨ the markdown conversion: a display script edited, a name changed or a markdown setting changed makes every
+// message's ⑨ key new, so SillyTavern's reprint of the chat converted every message again, though most come out of the
+// regex stage as they did. The converter's output is kept under a key of what it depends on: the text, the converter
+// instance and every change made to it through its API, the markdown settings of the ⑨ key. Showdown extensions that
+// read state of their own are what the key cannot see: as for the sanitized HTML, the first results served in a session
+// and 1 in SAN_SAMPLE after are converted again and compared, and one difference turns this off for the session.
+const MD_PREFIX = '\u0006'; // its entries in ⑨'s memory
+const convIds = new WeakMap(); // converter -> id (SillyTavern makes a new one when markdown settings change)
+let convSeq = 0;
+let convEpoch = 0; // bumped by every change to a converter through its API
+let mdOff = false;
+let mdServed = 0;
+let mdStore = false; // the current pass may keep its conversion (set at AFTER_REGEX)
+/** Bumps convEpoch whenever the converter's extensions, options or flavor change. */
+function watchConverter(conv) {
+    for (const name of ['addExtension', 'useExtension', 'removeExtension', 'setOption', 'setFlavor']) {
+        const orig = conv[name];
+        if (typeof orig !== 'function') continue;
+        conv[name] = function () {
+            convEpoch++;
+            return orig.apply(this, arguments);
+        };
+    }
+}
+/** The conversion of a display pass's text, kept or made and kept; undefined to convert as usual. */
+function markdownKept(conv, orig, text) {
+    const escapes = powerUserSettings?.markdown_escape_strings;
+    if (escapes && MACRO.test(escapes)) return undefined; // SillyTavern's exclusion extension evaluates them on every call
+    let id = convIds.get(conv);
+    if (id === undefined) convIds.set(conv, id = ++convSeq);
+    const key = MD_PREFIX + id + ':' + convEpoch + ':' + pipeVersion() + ':' + hash64(text) + ':' + text.length;
+    const kept = htmlMemo.get(key)?.value;
+    if (kept !== undefined) {
+        mdServed++;
+        if (mdServed > SAN_VERIFY && mdServed % SAN_SAMPLE !== 0) {
+            pipe.mdHits++;
+            return kept;
+        }
+        const out = orig.call(conv, text);
+        if (out !== kept) {
+            mdOff = true;
+            pipe.mdFallbacks++;
+            console.warn('[RegexPerf] ⑨ kept markdown conversion differed from the converter\'s own (a showdown extension that reads state of its own?): converting every render for this session', { expected: String(out).slice(-200), got: kept.slice(-200) });
+            return out;
+        }
+        pipe.mdHits++;
+        return out;
+    }
+    const out = orig.call(conv, text);
+    if (mdStore && typeof out === 'string') {
+        const size = (key.length + out.length) * 2;
+        const maxBytes = cfg.htmlMemoMaxMB * MB;
+        if (size <= maxBytes) {
+            htmlMemo.set(key, out, size);
+            htmlMemo.trim(cfg.htmlMemoMaxEntries, maxBytes);
+        }
+    }
+    return out;
+}
 /**
  * Wraps makeHtml() of the converter messageFormatting() is about to call. showdown sets makeHtml as an own property of
  * each Converter and SillyTavern remakes the converter in reloadMarkdownProcessor(), so this runs before every markdown
@@ -2203,10 +2266,20 @@ function ensureShowdownWrapped() {
                     if (view) view.off = true; // whole renders for this message from now on
                 }
             }
+            // the markdown stage of a display pass (not the placeholder's, not a streamed message's)
+            if (passT1 !== null && passT2 === null && htmlHit === null && streamKey === null && !mdOff && cfg.htmlMemo && cfg.markdownMemo && typeof text === 'string') {
+                try {
+                    const out = markdownKept(this, orig, text);
+                    if (out !== undefined) return out;
+                } catch (e) {
+                    fault(t`The markdown conversion cache`, e);
+                }
+            }
             return orig.apply(this, arguments); // markdown conversion has no side effects: a failed split is done whole
         };
         makeHtml[MAKE_HTML_WRAPPED] = true;
         conv.makeHtml = makeHtml;
+        watchConverter(conv);
     }
     showdownWrapped = !!conv?.makeHtml?.[MAKE_HTML_WRAPPED];
 }
@@ -2573,6 +2646,7 @@ function resetPassKeepTiming() {
     bypassOld = false;
     passRest = streamApply = displayPass = passVolatile = false;
     pending = streamView = streamTail = streamKey = passChName = passStatic = passStaticTrim = passMessageId = htmlHit = null;
+    mdStore = false;
 }
 
 /** The key of a streamed message's text: the reply and its reasoning stream apart. */
@@ -2752,6 +2826,7 @@ function installPersistHooks() {
     // After regex: append ④'s raw tail, or store the computed text for ⑤ (HTML is stored a stage later).
     mf.addHook((mes) => {
         if (passT0 !== null) passT1 = performance.now();
+        mdStore = !passVolatile && !measurePass; // the markdown stage next: its conversion may be kept (⑨)
         const tail = streamTail;
         const view = streamView;
         const p = pending; // null after a hit
@@ -2983,6 +3058,7 @@ function pipelineSummary() {
         htmlSavedMs: Math.max(0, pipe.htmlHits * avgPassMs() - pipe.htmlHitMs), // a hit still pays the placeholder markdown and the sanitizing
         paragraph: { passes: pipe.paraPasses, hits: pipe.paraHits, fallbacks: pipe.paraFallbacks },
         sanitized: { hits: pipe.sanHits, fallbacks: pipe.sanFallbacks, off: sanOff }, // ⑨'s kept sanitized HTML
+        markdown: { hits: pipe.mdHits, fallbacks: pipe.mdFallbacks, off: mdOff }, // ⑨'s kept markdown conversions
         converterWrapped: showdownWrapped, // the ⑨ placeholder and the ④ paragraph cache need the converter's makeHtml wrapped
         avgPassMs: avgPassMs(),
         loadMs: pipe.loadMs,
@@ -2995,7 +3071,8 @@ const faultText = () => (inert
     : t`⚠ Internal errors: ${faultLog.count}, each handled as SillyTavern alone would. First: ${faultLog.first.where}: ${faultLog.first.message}`);
 const pipeText = (p) => t`Display renders timed: ${p.full}, ${fmtMs(p.totalMs)} ms: regex ${p.regexPct}%, markdown ${p.markdownPct}%, sanitizing ${p.sanitizePct}%, this extension's own lookups ${p.hookPct}%`;
 const htmlText = (p) => t`Renders shown from stored HTML: ${p.htmlHits} (⑨ ${p.htmlHits - p.savedHits}, ⑤ ${p.savedHits}), about ${fmtMs(p.htmlSavedMs)} ms saved`
-    + (p.sanitized.hits ? ' ' + t`(sanitizing reused ${p.sanitized.hits} times)` : '') + (p.sanitized.off ? ' ' + t`(sanitized HTML no longer reused this session: a result differed)` : '');
+    + (p.sanitized.hits ? ' ' + t`(sanitizing reused ${p.sanitized.hits} times)` : '') + (p.sanitized.off ? ' ' + t`(sanitized HTML no longer reused this session: a result differed)` : '')
+    + (p.markdown.hits ? ' ' + t`(markdown conversions reused ${p.markdown.hits} times)` : '') + (p.markdown.off ? ' ' + t`(markdown conversions no longer reused this session: a result differed)` : '');
 const paraText = (p) => t`④ paragraph cache: ${p.paragraph.hits} streaming renders reused the finished paragraphs' HTML and converted the last paragraph only (${p.paragraph.passes} renders were split)`
     + (p.paragraph.fallbacks ? ' ' + t`(${p.paragraph.fallbacks} messages went back to whole renders)` : '');
 /** The stutter figures in words: late frames, long tasks and the display renders inside them. */
@@ -4080,6 +4157,7 @@ const settingsHtml = () => `
         ${feature('rpk_breaker', t`⑧ Circuit breaker: turn off a script that keeps running long`, t`After the set number of runs over the set time (3 runs over 500 ms by default), the script is skipped for the rest of the session, with an Undo in the toast and in the table. The script itself is never changed. Off by default.`)}
         <div class="rpk-feature-group">
         ${feature('rpk_htmlMemo', t`⑨ Reuse the formatted HTML (HTML cache)`, t`When a message is rendered again unchanged (swipes, re-renders, scrolling back, reopening a chat), the HTML made last time is reused: regex scripts and markdown are both skipped. Memory-only, limited under Limits; with ⑤ on, the HTML is saved in the browser's IndexedDB too. A message whose text, scripts, names or markdown settings changed is formatted again.`)}
+        ${feature('rpk_markdownMemo', t`Also reuse the markdown conversion`, t`Editing a display script, changing a name or a markdown setting makes every message's ⑨ key new, and SillyTavern prints the whole chat again: the converter (showdown) ran on every message, though most come out of the regex scripts as before. The conversion of a text is kept with ⑨'s under a key of the text, the converter and every change made to it, and the markdown settings; only the messages whose text changed are converted again. Checked like the sanitized HTML below.`, { sub: true })}
         ${feature('rpk_sanitizeMemo', t`Also reuse the sanitized HTML`, t`SillyTavern sanitizes (DOMPurify) every message it shows, a stored one too, and that is most of what a reused render still costs. The sanitized HTML is kept with ⑨'s (and saved with ⑤'s) under a key of what it depends on: the input, the sanitizer's version, hooks and settings, and whether external media is allowed for the open character or group. The first results of a session and 1 in 64 after are compared with the sanitizer's own; one difference turns this off for the session, with a console warning.`, { sub: true })}
         </div>
         ${feature('rpk_boost', t`⑩ Run slow patterns in a faster way`, t`Two shapes of pattern cost far more than they need to. One that begins with "anything" ([\\s\\S]*&lt;/think&gt;) is tried again from every character after its last possible match: the run stops there. One that repeats a choice between characters (.|\\s)* can freeze the page: it runs as one character class. The result is exactly the same.`)}

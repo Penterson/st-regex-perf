@@ -47,7 +47,13 @@ export function setConverter(mode) { converterMode = mode; }
  * reloadMarkdownProcessor().
  */
 export function Converter() {
+    const extensions = []; // a function of the output, as a showdown 'output' extension would be
+    this.addExtension = (fn) => { extensions.push(fn); };
     this.makeHtml = function (s) {
+        const out = convert(s);
+        return extensions.reduce((html, fn) => fn(html), out);
+    };
+    const convert = (s) => {
         counters.makeHtml++;
         counters.converterChars += s.length;
         if (converterMode === 'identity') return s;

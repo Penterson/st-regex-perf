@@ -434,7 +434,7 @@ test('reset settings restores the defaults; open sections are remembered across 
     assert.deepEqual(r.changed, { prefilter: false, memoMaxEntries: 4, persistDbMaxMB: 2 });
     const features = { ...r.after };
     delete features.ui;
-    assert.deepEqual(features, { profiler: true, profilerSampling: false, timeReplacer: true, prefilter: true, memo: true, memoStatic: true, memoPostHoc: true, fastPath: true, fastPathStatic: true, htmlMemo: true, sanitizeMemo: true, htmlMemoMaxEntries: 2000, htmlMemoMaxMB: 32, streamingIncremental: true, streamingParagraphCache: true, adaptive: true, frameStats: false, memoMaxEntries: 3000, memoMaxLen: 20000, memoMaxMB: 64, streamingSkip: true, streamingThrottle: false, streamingThrottleMs: 500, persist: true, persistMaxLen: 60000, persistDbMaxMB: 64, memoHashKeys: false, autoMeasure: false, loadHintMs: 3000, fuse: false, fuseLen: 20000, breaker: false, breakerMs: 500, breakerCount: 3, lint: true, listBadges: true, boost: true, cardCheck: true, schema: 1 }, 'defaultSettings');
+    assert.deepEqual(features, { profiler: true, profilerSampling: false, timeReplacer: true, prefilter: true, memo: true, memoStatic: true, memoPostHoc: true, fastPath: true, fastPathStatic: true, htmlMemo: true, sanitizeMemo: true, markdownMemo: true, htmlMemoMaxEntries: 2000, htmlMemoMaxMB: 32, streamingIncremental: true, streamingParagraphCache: true, adaptive: true, frameStats: false, memoMaxEntries: 3000, memoMaxLen: 20000, memoMaxMB: 64, streamingSkip: true, streamingThrottle: false, streamingThrottleMs: 500, persist: true, persistMaxLen: 60000, persistDbMaxMB: 64, memoHashKeys: false, autoMeasure: false, loadHintMs: 3000, fuse: false, fuseLen: 20000, breaker: false, breakerMs: 500, breakerCount: 3, lint: true, listBadges: true, boost: true, cardCheck: true, schema: 1 }, 'defaultSettings');
     assert.deepEqual(r.controls, { prefilter: true, memoMaxEntries: '3000', persistDbMaxMB: '64' }, 'the controls follow');
     assert.ok(r.saved >= 1, 'saved');
     assert.equal(r.toast, 'Settings restored to their defaults.');
@@ -566,7 +566,7 @@ test('release hygiene: manifest version in the changelog, auto_update on, screen
 test('unchanged vs baseline: settings, controls, toggles, /regexperf and ⑤ clearing behave as before', async ({ each }) => {
     for (const locale of ['ko-kr', 'en']) {
         const r = await each('ux', null, { locale, variants: ['baseline', 'current'] });
-        const added = ['memoMaxMB', 'streamingThrottle', 'streamingThrottleMs', 'persistDbMaxMB', 'memoHashKeys', 'autoMeasure', 'loadHintMs', 'ui', 'fastPath', 'memoStatic', 'memoPostHoc', 'profilerSampling', 'timeReplacer', 'fuse', 'fuseLen', 'breaker', 'breakerMs', 'breakerCount', 'lint', 'listBadges', 'fastPathStatic', 'htmlMemo', 'htmlMemoMaxEntries', 'htmlMemoMaxMB', 'streamingIncremental', 'adaptive', 'frameStats', 'streamingParagraphCache', 'boost', 'cardCheck', 'sanitizeMemo', 'schema'];
+        const added = ['memoMaxMB', 'streamingThrottle', 'streamingThrottleMs', 'persistDbMaxMB', 'memoHashKeys', 'autoMeasure', 'loadHintMs', 'ui', 'fastPath', 'memoStatic', 'memoPostHoc', 'profilerSampling', 'timeReplacer', 'fuse', 'fuseLen', 'breaker', 'breakerMs', 'breakerCount', 'lint', 'listBadges', 'fastPathStatic', 'htmlMemo', 'htmlMemoMaxEntries', 'htmlMemoMaxMB', 'streamingIncremental', 'adaptive', 'frameStats', 'streamingParagraphCache', 'boost', 'cardCheck', 'sanitizeMemo', 'markdownMemo', 'schema'];
         assert.deepEqual(Object.keys(r.current.initial).filter(k => !added.includes(k)), Object.keys(r.baseline.initial));
         // ⑤ is on by default since it stores in IndexedDB instead of the chat file (0.5.0)
         for (const [k, v] of Object.entries(r.baseline.initial)) if (k !== 'persist') assert.equal(r.current.initial[k], v, `default ${k}`);
@@ -1179,7 +1179,7 @@ test('⑤ rows: messages with the same text in other places keep a row each, and
 test('"Measure on this chat" stores no ⑤ rows or ⑨ entries for the messages it renders', async ({ each }) => {
     const r = (await each('measureStoresNothing', null, { variants: ['current'] })).current;
     assert.equal(r.measured, true);
-    assert.deepEqual(r.before, { rows: 5, html: 10 }, 'the 5 messages\' HTML and their sanitized HTML (⑨\'s memory holds both)');
+    assert.deepEqual(r.before, { rows: 5, html: 15 }, 'the 5 messages\' HTML, their markdown conversions and their sanitized HTML (⑨\'s memory holds all three)');
     assert.deepEqual(r.after, r.before);
 });
 
@@ -1921,7 +1921,7 @@ test('a render served from ⑨ runs no script; each display script SillyTavern w
     assert.equal(counted, r.none.gets, 'as many skipped runs as SillyTavern alone runs scripts on the same render');
 });
 
-// ---- 0.10.0 ----
+// ---- 0.10.0 / 0.11.0 ----
 
 test('⑨ sanitized HTML: served renders skip the sanitizer after the first checks; media and hook changes sanitize again; a reopened chat is served from ⑤; a stale hook is caught', async ({ each }) => {
     const r = await each('keptSanitizing', null, { variants: ['none', 'current'] });
@@ -1944,4 +1944,23 @@ test('⑨ sanitized HTML: served renders skip the sanitizer after the first chec
     assert.equal(c.warnings, 1);
     assert.equal(c.pipeline.off, true);
     assert.equal(c.pipeline.fallbacks, 1);
+});
+
+test('⑨ markdown conversions: a reprint after a script edit or a rename converts only the messages whose text changed; a converter change converts all; a stale extension is caught', async ({ each }) => {
+    const r = await each('keptMarkdown', null, { variants: ['none', 'current'] });
+    const { current: c, none: n } = r;
+    for (const k of ['first', 'edit1', 'edit2', 'rename', 'extended', 'after']) assert.deepEqual(c[k].outs, n[k].outs, `${k}: the output is SillyTavern's`);
+    assert.ok([n.edit1, n.edit2, n.rename].every(x => x.converted === 6), 'SillyTavern converts every message of every print');
+    assert.equal(c.first.converted, 6);
+    assert.equal(c.edit1.converted, 2 + 3, 'the two edited messages, and the first three served conversions of the session checked');
+    assert.equal(c.edit2.converted, 2, 'the two edited messages only');
+    assert.equal(c.rename.converted, 1, 'only the message with the name in it');
+    assert.equal(c.extended.converted, 6, 'an extension added to the converter: every message converted again');
+    assert.match(c.extended.outs[0], /<b class="x">/);
+    const caught = c.stale.findIndex(out => out.endsWith('<!--q-->'));
+    assert.ok(caught > 0, `stale renders before the check: ${caught}`);
+    assert.ok(c.stale.slice(caught).every(out => out.endsWith('<!--q-->')), 'every render after the check is converted');
+    assert.ok(c.after.outs.every(out => out.endsWith('<!--q-->')));
+    assert.equal(c.warnings, 1);
+    assert.deepEqual([c.pipeline.off, c.pipeline.fallbacks], [true, 1]);
 });

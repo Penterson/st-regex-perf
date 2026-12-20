@@ -4307,7 +4307,7 @@ export async function servedRenders(h) {
     return { first, second, gets, bypassed, htmlHits: j?.pipeline.htmlHits ?? null };
 }
 
-// ---- 0.10.0 ----
+// ---- 0.10.0 / 0.11.0 ----
 
 /**
  * ⑨'s kept sanitized HTML: served renders skip the sanitizer after the checked ones; another key (external media
@@ -4357,5 +4357,47 @@ export async function keptSanitizing(h) {
     r.after = pass();
     r.pipeline = (await json(h))?.pipeline.sanitized ?? null;
     r.warnings = h.warnings.filter(w => w.includes('sanitized HTML differed')).length;
+    return r;
+}
+
+/**
+ * ⑨'s kept markdown conversions: SillyTavern prints the chat again after a display script is edited and after a rename;
+ * only the messages whose text changed are converted again. A change to the converter through its API converts
+ * everything again; an extension whose output follows state of its own is caught by the sampled check.
+ */
+export async function keptMarkdown(h) {
+    h.st.setConverter('para');
+    const edit = (rep) => script({ id: 'tagged', scriptName: 'Tagged', findRegex: '/<t>/g', replaceString: rep, markdownOnly: true });
+    await useScripts(h, [script({ findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true }), edit('[1]'), script({ scriptName: 'Name', findRegex: '/@me/g', replaceString: '{{char}}', markdownOnly: true })]);
+    h.st.setState({ chat: Array.from({ length: 6 }, (_, i) => msg(`m${i} **b**${i < 2 ? ' <t>' : ''}${i === 5 ? ' @me' : ''}`)) });
+    const c = h.st.counters;
+    const pass = () => {
+        const before = c.makeHtml;
+        const outs = h.st.chat.map((m, i) => h.st.messageFormatting(m.mes, m.name, false, false, i));
+        return { outs, converted: c.makeHtml - before };
+    };
+    const editTo = async (rep) => {
+        h.extension_settings.regex = [h.extension_settings.regex[0], edit(rep), h.extension_settings.regex[2]];
+        await sleep(0); // the edit is a user's action, its own task
+        return pass(); // SillyTavern prints the chat again
+    };
+    const r = {};
+    r.first = pass();
+    r.edit1 = await editTo('[2]'); // two messages change; the others' first three are checked
+    r.edit2 = await editTo('[3]');
+    h.st.setState({ name2: 'Renamed' }); // every key changes; one message has the name in it
+    await sleep(0);
+    r.rename = pass();
+    h.st.converter.addExtension((html) => html.replace(/<b>/g, '<b class="x">')); // the converter changed: everything converted again
+    r.extended = await editTo('[4]');
+    let mark = 'p';
+    h.st.converter.addExtension((html) => `${html}<!--${mark}-->`);
+    await editTo('[5]');
+    mark = 'q'; // its output changes, the converter does not: only the check can tell
+    r.stale = [];
+    for (let k = 0; k < 15; k++) r.stale.push((await editTo(`[${6 + k}]`)).outs[5]);
+    r.after = await editTo('[30]');
+    r.pipeline = (await json(h))?.pipeline.markdown ?? null;
+    r.warnings = h.warnings.filter(w => w.includes('markdown conversion differed')).length;
     return r;
 }
