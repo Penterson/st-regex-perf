@@ -410,8 +410,12 @@ function tryParse(source, flags) {
 // id, so a string flowing through every script is scanned once per literal. With keep (displayed messages, which
 // re-render) the litCacheMax() most recent inputs are remembered.
 const litCacheMax = () => Math.max(256, 2 * st.chat.length); // it grows with the chat
+// The inputs it keeps are every text a display pass makes, one per script that changed it: without a limit in bytes it
+// grew with the chat, counted in no limit (a 1000-message chat of 4000 characters each: 11 MB, where ③ did not hold them).
+const LIT_CACHE_BYTES = byMemory(2, 4, 8) * MB;
 const litIds = new Map(); // literal or "\0source/flags" -> id
 const litCache = new Map(); // input -> answers by id
+let litCacheBytes = 0; // its inputs' size, 2 bytes per UTF-16 unit
 let litIn = null;
 let litSeen = null;
 const litId = (key) => {
@@ -426,15 +430,29 @@ function litPresent(str, id, lit, re, keep) {
             litSeen = [];
         } else {
             litSeen = litCache.get(str);
-            if (!litSeen) setCapped(litCache, str, litSeen = [], litCacheMax());
+            if (!litSeen) {
+                litCache.set(str, litSeen = []);
+                litCacheBytes += str.length * 2;
+                trimLitCache();
+            }
         }
     }
     let v = litSeen[id];
     if (v === undefined) litSeen[id] = v = re ? re.test(str) : str.includes(lit);
     return v;
 }
+/** Drops the oldest inputs until the literal cache fits its count and its size. */
+function trimLitCache() {
+    const max = litCacheMax();
+    for (const key of litCache.keys()) {
+        if (litCache.size <= max && litCacheBytes <= LIT_CACHE_BYTES) return;
+        litCache.delete(key);
+        litCacheBytes -= key.length * 2;
+    }
+}
 const clearLitCache = () => {
     litCache.clear();
+    litCacheBytes = 0;
     litIn = litSeen = null;
 };
 
@@ -1027,7 +1045,7 @@ const analysisOf = (re) => cached(analysisCache, keyOf(re), () => {
     } catch (e) {
         if (!(e instanceof RangeError)) throw e;
         // nested deeper than the analysers' stack allows: the pattern runs as it is, without ②, ④'s incremental runs or ⑩
-        return { needle: extractNeedle(re.source, re.flags, null), redos: NO_REDOS, lineLocal: false, eased: null, safe: false, lastStart: null };
+        return { needle: extractNeedle(re.source, re.flags, null), redos: NO_REDOS, lineLocal: false, eased: null, safe: false, lastStart: null, probe: false };
     }
 });
 function analyse(re) {
@@ -1038,8 +1056,17 @@ function analyse(re) {
     const easedSource = easeSource(source, flags, parsed);
     let eased = null;
     if (easedSource !== null) try { eased = new RegExp(easedSource, flags); } catch { /* the pattern as it is */ }
-    return { needle, redos, lineLocal: isLineLocal(re, parsed), eased, safe: !!eased && !!redos.severity && !analyzeRedos(easedSource, flags).severity, lastStart: lastStartOf(source, flags, parsed, needle) };
+    const safe = !!eased && !!redos.severity && !analyzeRedos(easedSource, flags).severity;
+    return { needle, redos, lineLocal: isLineLocal(re, parsed), eased, safe, lastStart: lastStartOf(source, flags, parsed, needle), probe: probeable(parsed, flags, redos, safe) };
 }
+/**
+ * Whether this extension may run a pattern where SillyTavern does not (the lint's search for a second match, the order
+ * check's run on an earlier script's input): read by the parser, without a backtracking risk in the form it runs in
+ * (⑩'s, where that removes it) and without an unbounded repeat at its start. Anything else can cost far more there than
+ * the run SillyTavern makes: /(\w+\s?)+:/ matches at once in SillyTavern and froze the page searching the rest of the
+ * text, and a pattern that begins with [\s\S]*? runs over the rest once for every character it fails at.
+ */
+const probeable = (parsed, flags, redos, safe) => !!parsed && !startsOpen(parsed, flags) && (!redos.severity || safe);
 
 /**
  * SillyTavern's script lists as {origin, list, runs}, in the engine's priority order (global, preset, scoped). A
@@ -1485,7 +1512,9 @@ function getStat(key, re) {
             spike: null, // {ms, len, head, messageId, chat}: the newest run over SPIKE_MS (chat: ⑤'s key of the open one)
             spikes: [], // the SPIKE_KEEP newest such runs, newest first
             moreMatches: 0, // runs without g that would have matched again (lint "missing g")
+            gProbes: 0, // runs searched for a second match (lint "missing g"), at most G_PROBES
             needle: null, redos: NO_REDOS, // set with the wrapper's meta
+            probe: false, // the pattern may run where SillyTavern does not run it, see probeable() (set with the wrapper's meta)
             fused: 0, // ⑦ inputs skipped
             broken: 0, // ⑧ runs skipped since the breaker tripped
             slowRuns: 0, // ⑧ runs over breakerMs
@@ -1505,6 +1534,7 @@ const NO_MATCH = '\u0000rpk';
 const LAST_MATCH_MARK = /^/;
 const GOLDEN = (Math.sqrt(5) - 1) / 2; // ① which runs are timed: n × this, mod 1, spreads evenly without a period
 const MORE_MATCHES = 3; // runs that make the lint's "missing g" certain
+const G_PROBES = 16; // matched runs of a script searched for a second match: the search is work SillyTavern does not do
 
 // How far the current replace got, for its fail-safe (saved and restored around each call: a replacer can run scripts
 // of its own): 0 this extension's code before the replace, 1 SillyTavern's replacer can be running, 2 the output exists.
@@ -1620,7 +1650,9 @@ class PerfRegExp extends RegExp {
             }
         }
 
-        const eased = boost ? meta.eased : null; // ⑩
+        // ⑩; its rewrite of a pattern whose exponential risk it removes stays in a measurement's features-off pass, or that
+        // pattern froze the page the measurement was asked on
+        const eased = boost || (measurePass && stat.safe && settings.boost) ? meta.eased : null;
         const native = eased ?? this._native;
         native.lastIndex = 0;
         // ① sampling: 1 run in SAMPLE_EVERY past SAMPLE_AFTER runs, 1 in LIGHT_EVERY when adaptive; each timed run
@@ -1742,11 +1774,15 @@ class PerfRegExp extends RegExp {
             if (out !== str) stat.changed += weight;
             matched ||= out !== str || RegExp.$_ !== NO_MATCH;
             if (matched) stat.matched += weight;
-            // lint "missing g" (short inputs only, until it is certain)
-            if (matched && !native.global && stat.moreMatches < MORE_MATCHES && str.length <= CONFLICT_TEST_MAX) {
-                const m = native.exec(str);
+            // lint "missing g": SillyTavern looks for the first match only, so the search past it is this extension's own
+            // work. Short inputs, patterns cheap to search (probeable()) in their ⑩ form, G_PROBES runs a script at most.
+            if (matched && !native.global && meta.probe && stat.moreMatches < MORE_MATCHES && stat.gProbes < G_PROBES && str.length <= CONFLICT_TEST_MAX) {
+                stat.gProbes++;
+                const probe = meta.eased ?? this._native;
+                probe.lastIndex = 0;
+                const m = probe.exec(str);
                 if (m) {
-                    const all = this._all ??= new RegExp(native.source, native.flags + 'g');
+                    const all = this._all ??= new RegExp(probe.source, probe.flags + 'g');
                     all.lastIndex = m.index + (m[0].length || 1);
                     if (all.test(str)) stat.moreMatches++;
                 }
@@ -1800,7 +1836,9 @@ function noteConflict(earlier, later, input, keep) {
     const had = later.needle.test(input, keep);
     [litIn, litSeen] = seen;
     if (!had) return;
-    const confirmed = input.length <= CONFLICT_TEST_MAX;
+    // SillyTavern never runs the later pattern on this input: only short inputs and patterns cheap to search there
+    // (probeable()) are run to confirm the match
+    const confirmed = input.length <= CONFLICT_TEST_MAX && earlier.probe && later.probe;
     if (confirmed) {
         later.native.lastIndex = 0;
         const m = later.native.exec(input);
@@ -1888,8 +1926,8 @@ function wrapperFor(regexString, base) {
         stat.ids = info?.ids ?? [];
         for (const id of stat.ids) statById.set(id, stat);
         const { needle, redos } = form ? analysisOf(base) : info;
-        const { eased, safe, lastStart } = analysisOf(base);
-        Object.assign(stat, { needle, redos, safe, native: eased ?? w._native });
+        const { eased, safe, lastStart, probe } = analysisOf(base);
+        Object.assign(stat, { needle, redos, safe, probe, native: eased ?? w._native });
         const replaceSig = info?.replaceSig ?? null;
         if (stat.tripped && stat.replaceSig !== undefined && stat.replaceSig !== replaceSig) untrip(stat); // ⑧ an edit of this script resets it
         stat.replaceSig = replaceSig;
@@ -1898,6 +1936,7 @@ function wrapperFor(regexString, base) {
             markdownOnly: !!info?.markdownOnly,
             test: stat.needle.test,
             eased, lastStart, // ⑩
+            probe, // see probeable()
             memoPrefix: info?.pure || info?.semiPure ? key + '\u0001' + info.replaceSig + (info.pure ? '\u0001' : '\u0002') + macroEngine : null,
             memoStatic: info?.semiPure ? (info.semiPureTrims ? 2 : 1) : 0, // 2: a trim string holds a static macro
             fast: form || fastPathOff.has(info.fast?.key) ? null : info.fast,
@@ -2678,7 +2717,7 @@ function conflictsOf(r) {
 }
 const conflictText = (c) => (c.confirmed
     ? t`"${c.earlier.name}" runs first and removes what "${c.later.name}" would have matched: ${c.count} times`
-    : t`"${c.earlier.name}" runs first and removes the literal "${c.later.name}" looks for: ${c.count} times (match not verified on long inputs)`);
+    : t`"${c.earlier.name}" runs first and removes the literal "${c.later.name}" looks for: ${c.count} times (match not verified: a long input, or a pattern too costly to run again)`);
 const spikeText = (sp) => t`Last spike: ${fmtMs(sp.ms)} ms on ${sp.len} characters, starting ${JSON.stringify(sp.head)}`;
 /** The message a spike happened on, null when unknown or while another chat is open (the number is another message there). */
 const spikeMessage = (sp) => (sp.messageId != null && sp.chat === persistChatKeyNow() ? sp.messageId : null);
@@ -3554,7 +3593,7 @@ function updateListBadges() {
     forgetChipEdits();
 }
 
-const COUNTERS = ['calls', 'totalMs', 'maxMs', 'replMs', 'matched', 'changed', 'skipped', 'hits', 'streamSkipped', 'bypass', 'htmlBypass', 'fast', 'boosted', 'incremental', 'seen', 'seenMatched', 'unseen', 'fused', 'broken', 'slowRuns', 'moreMatches', 'spike', 'spikes'];
+const COUNTERS = ['calls', 'totalMs', 'maxMs', 'replMs', 'matched', 'changed', 'skipped', 'hits', 'streamSkipped', 'bypass', 'htmlBypass', 'fast', 'boosted', 'incremental', 'seen', 'seenMatched', 'unseen', 'fused', 'broken', 'slowRuns', 'moreMatches', 'gProbes', 'spike', 'spikes'];
 const FEATURES_OFF = { profiler: false, prefilter: false, memo: false, htmlMemo: false, persist: false, fastPath: false, boost: false, breaker: false, adaptive: false };
 const CACHES_OFF = { profiler: false, memo: false, htmlMemo: false, persist: false, breaker: false, adaptive: false }; // per row: ② as set
 

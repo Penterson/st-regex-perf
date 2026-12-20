@@ -311,7 +311,7 @@ test('order conflicts: an earlier script removing what a later one would have ma
     assert.match(r.current.report, new RegExp(`^Order conflicts \\(an earlier script removed what a later one looks for\\)\n${text.replace(/[()"]/g, '\\$&')}, e\\.g\\. "a <x>y b 0 "$`, 'm'));
     assert.match(row(reportRows(r.current.report), 'Tagged').Warnings, /order conflict/);
     const long = (await each('orderConflict', { long: true }, { variants: ['current'] })).current;
-    assert.match(long.taggedBadge, /removes the literal "Tagged" looks for: 3 times \(match not verified on long inputs\)$/, 'inputs over 4000 characters are not re-run');
+    assert.match(long.taggedBadge, /removes the literal "Tagged" looks for: 3 times \(match not verified: a long input, or a pattern too costly to run again\)$/, 'inputs over 4000 characters are not re-run');
 });
 
 test('per-message time: "Measure on this chat" lists the 5 slowest messages under the result and in the report', async ({ each }) => {
@@ -1871,4 +1871,20 @@ test('feature 3: a character\'s scripts are checked when its chat opens: a toast
     assert.equal(r[0], 'warning: Scripts of Carda: exponential backtracking risk: Words; invalid pattern: Broken. Not allowed yet. To keep such a script from freezing the page: ⑧ circuit breaker');
     const off = (await each('cardCheck', { on: false }, { variants: ['current'] })).current;
     assert.deepEqual(off, []);
+});
+
+// ---- 0.8.1: this extension's own runs ----
+
+test('the lint and the order check run no pattern where it can backtrack for ever or starts with a repeat, and the lint searches 16 matched runs a script', async ({ each }) => {
+    const r = await each('ownRuns', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.current.out, r.none.out);
+    assert.ok(r.current.ms < 250, `3 messages took ${r.current.ms} ms: a pattern ran where SillyTavern does not run it (froze the page in 0.8.0)`);
+    assert.match(r.current.conflict ?? '', /^"Strip b" runs first and removes the literal "After b" looks for: 3 times \(match not verified: a long input, or a pattern too costly to run again\)$/);
+    assert.deepEqual(r.current.probes, { digit: 16, open: 0 }, 'the search for a second match: 16 runs of a cheap pattern, none of one starting with [\\s\\S]*?');
+});
+
+test('"Measure on this chat" keeps ⑩\'s rewrite of a pattern whose backtracking it removes, in the features-off pass too', async ({ each }) => {
+    const r = (await each('measureEased', null, { variants: ['current'] })).current;
+    assert.ok(r.ms < 500, `the measurement took ${r.ms} ms: the features-off pass ran the pattern without ⑩`);
+    assert.match(r.result, /This chat \(3 messages\)/);
 });

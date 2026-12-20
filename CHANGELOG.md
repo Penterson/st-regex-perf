@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.1 — 2026-12-20
+
+Why this release: with some scripts the extension froze the page, or slowed it down, where SillyTavern alone did not. Two of its own checks ran a script's pattern on text or at places SillyTavern never runs it on.
+
+### Freezes
+
+- Lint "missing g" searched the rest of a message after the first match of every script without `g`, on every matched run, until it had found three. SillyTavern stops at the first match. A nested quantifier such as `/(\w+\s?)+:/` matched at once in SillyTavern and backtracked without end in that search: the page froze (100 messages: 1.1 ms without the extension, no end with it). A pattern that begins with an unbounded repeat (`/[\s\S]*?<\/thinking>/`) ran over the rest once for every character after the match: the save path of 100 such messages took 25 ms instead of 0.4 ms.
+- The order-conflict check ran the later script's pattern on the earlier script's input, which SillyTavern never does. With a nested quantifier the page froze (100 messages: 4.7 ms without the extension, no end with it).
+- Both now run a pattern only when the analyzer finds no backtracking risk in the form it runs in (⑩'s, where that removes the risk) and it does not begin with an unbounded repeat. The search for a second match looks at a script's first 16 matched runs only. A conflict that is not verified says so: "match not verified: a long input, or a pattern too costly to run again".
+- "Measure on this chat" ran its features-off pass without ⑩: a pattern ⑩ makes safe (`/<a>(.|\s)*<\/a>/`) froze the page the measurement was asked on. ⑩'s rewrite of such a pattern stays on in that pass; its early stop is still measured as a saving.
+
+### Memory
+
+- ②'s cache of literal answers kept every text a display pass made, one per script that changed it, up to twice the chat's length, outside every limit: 11 MB of heap in a 1000-message chat of 4000 characters each with ③, ⑤ and ⑨ off (with ③ on, its entries hold the same texts). It now holds at most 8 MB (2 / 4 MB on devices reporting 2 / 4 GB).
+
+### Tests
+
+- 2 new cases (200). Both fail on 0.8.0: the first in 0.8 s instead of freezing, the second in 5.4 s.
+
 ## 0.8.0 — 2026-12-18
 
 Why this release: a third full review, by four reviewers reading the code fresh, found results that could differ from SillyTavern's in rarer setups; and the prompt SillyTavern builds for every reply still ran the name-macro scripts on every message.

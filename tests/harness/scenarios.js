@@ -4186,3 +4186,66 @@ export async function cardCheck(h, opts) {
     await open('card-2'); // another chat of the same character: told already
     return h.toasts.slice(before).map(([kind, m]) => `${kind}: ${m}`);
 }
+
+// ---- 0.8.1: this extension's own runs ----
+
+/**
+ * Runs fn while counting exec() calls of regexes with this source and these flags: once exec is patched, test() and
+ * matchAll() look it up and call it too.
+ */
+function execCalls(source, flags, fn) {
+    const orig = RegExp.prototype.exec;
+    let n = 0;
+    RegExp.prototype.exec = function (...args) {
+        if (this.source === source && this.flags === flags) n++;
+        return orig.apply(this, args);
+    };
+    try {
+        fn();
+    } finally {
+        RegExp.prototype.exec = orig;
+    }
+    return n;
+}
+
+/**
+ * The lint's search for a second match and the order check's run on an earlier script's input are work SillyTavern does
+ * not do: a pattern that can backtrack for ever there, or that begins with an unbounded repeat, is not run so, and a
+ * script is searched for a second match in its first 16 matched runs only.
+ */
+export async function ownRuns(h) {
+    const words = 'w'.repeat(22) + ' end'; // each search that fails over it backtracks ~4 million times
+    await useScripts(h, [
+        script({ scriptName: 'Name', findRegex: '/(\\w+\\s?)+:/', replaceString: '{{match}}!' }), // no g: SillyTavern stops at the first match
+        script({ scriptName: 'Strip b', findRegex: '/<b>/g', replaceString: '' }),
+        script({ scriptName: 'After b', findRegex: '/<b>(\\w+\\s?)+:/g', replaceString: '' }), // SillyTavern runs it on the text without <b>
+    ]);
+    const t0 = performance.now();
+    const out = [0, 1, 2].map(i => h.engine.getRegexedString(`Note${i}: <b>${words}`, P.AI));
+    const ms = performance.now() - t0;
+    const root = panel(true);
+    const conflict = rowOf(root, 'After b')?.querySelector('.rpk-badge[title*="runs first"]')?.title ?? null;
+    await useScripts(h, [
+        script({ scriptName: 'Digit', findRegex: '/\\d/', replaceString: '#' }),
+        script({ scriptName: 'Open', findRegex: '/[\\s\\S]*?<\\/t>/', replaceString: '' }),
+    ]);
+    const unique = (i) => `x${'y'.repeat(i)} 5 a</t> b`; // one digit and one </t> each, never the same text twice (③)
+    const runs = (source) => execCalls(source, 'g', () => { for (let i = 0; i < 40; i++) h.engine.getRegexedString(unique(i), P.AI); });
+    const probes = { digit: runs('\\d') };
+    probes.open = runs('[\\s\\S]*?<\\/t>');
+    return { out, ms, conflict, probes };
+}
+
+/**
+ * "Measure on this chat" with a script ⑩ rewrites: its features-off pass keeps the rewrite, where the pattern alone
+ * backtracks for seconds on every message (SillyTavern alone would too; with the extension the chat renders at once).
+ */
+export async function measureEased(h) {
+    await useScripts(h, [script({ scriptName: 'Choice', findRegex: '/<a>(.|\\s)*<\\/a>/g', replaceString: '', markdownOnly: true })]);
+    const open = '<a>' + ' '.repeat(30); // never closed: without ⑩ each message takes about a second and doubles per space
+    h.st.setState({ chat: Array.from({ length: 3 }, (_, i) => msg(`${i} ${open}`)) });
+    h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, m.name, false, false, i));
+    const t0 = performance.now();
+    await h.commands.regexperf.callback({}, 'measure');
+    return { ms: performance.now() - t0, result: panel(true).querySelector('#rpk_measure_result')?.textContent ?? '' };
+}
