@@ -434,7 +434,7 @@ test('reset settings restores the defaults; open sections are remembered across 
     assert.deepEqual(r.changed, { prefilter: false, memoMaxEntries: 4, persistDbMaxMB: 2 });
     const features = { ...r.after };
     delete features.ui;
-    assert.deepEqual(features, { profiler: true, profilerSampling: false, timeReplacer: true, prefilter: true, memo: true, memoStatic: true, memoPostHoc: true, fastPath: true, fastPathStatic: true, htmlMemo: true, htmlMemoMaxEntries: 2000, htmlMemoMaxMB: 32, streamingIncremental: true, streamingParagraphCache: true, adaptive: true, frameStats: false, memoMaxEntries: 3000, memoMaxLen: 20000, memoMaxMB: 64, streamingSkip: true, streamingThrottle: false, streamingThrottleMs: 500, persist: true, persistMaxLen: 60000, persistDbMaxMB: 64, memoHashKeys: false, autoMeasure: false, loadHintMs: 3000, fuse: false, fuseLen: 20000, breaker: false, breakerMs: 500, breakerCount: 3, lint: true, listBadges: true, boost: true, cardCheck: true, schema: 1 }, 'defaultSettings');
+    assert.deepEqual(features, { profiler: true, profilerSampling: false, timeReplacer: true, prefilter: true, memo: true, memoStatic: true, memoPostHoc: true, fastPath: true, fastPathStatic: true, htmlMemo: true, sanitizeMemo: true, htmlMemoMaxEntries: 2000, htmlMemoMaxMB: 32, streamingIncremental: true, streamingParagraphCache: true, adaptive: true, frameStats: false, memoMaxEntries: 3000, memoMaxLen: 20000, memoMaxMB: 64, streamingSkip: true, streamingThrottle: false, streamingThrottleMs: 500, persist: true, persistMaxLen: 60000, persistDbMaxMB: 64, memoHashKeys: false, autoMeasure: false, loadHintMs: 3000, fuse: false, fuseLen: 20000, breaker: false, breakerMs: 500, breakerCount: 3, lint: true, listBadges: true, boost: true, cardCheck: true, schema: 1 }, 'defaultSettings');
     assert.deepEqual(r.controls, { prefilter: true, memoMaxEntries: '3000', persistDbMaxMB: '64' }, 'the controls follow');
     assert.ok(r.saved >= 1, 'saved');
     assert.equal(r.toast, 'Settings restored to their defaults.');
@@ -566,7 +566,7 @@ test('release hygiene: manifest version in the changelog, auto_update on, screen
 test('unchanged vs baseline: settings, controls, toggles, /regexperf and ⑤ clearing behave as before', async ({ each }) => {
     for (const locale of ['ko-kr', 'en']) {
         const r = await each('ux', null, { locale, variants: ['baseline', 'current'] });
-        const added = ['memoMaxMB', 'streamingThrottle', 'streamingThrottleMs', 'persistDbMaxMB', 'memoHashKeys', 'autoMeasure', 'loadHintMs', 'ui', 'fastPath', 'memoStatic', 'memoPostHoc', 'profilerSampling', 'timeReplacer', 'fuse', 'fuseLen', 'breaker', 'breakerMs', 'breakerCount', 'lint', 'listBadges', 'fastPathStatic', 'htmlMemo', 'htmlMemoMaxEntries', 'htmlMemoMaxMB', 'streamingIncremental', 'adaptive', 'frameStats', 'streamingParagraphCache', 'boost', 'cardCheck', 'schema'];
+        const added = ['memoMaxMB', 'streamingThrottle', 'streamingThrottleMs', 'persistDbMaxMB', 'memoHashKeys', 'autoMeasure', 'loadHintMs', 'ui', 'fastPath', 'memoStatic', 'memoPostHoc', 'profilerSampling', 'timeReplacer', 'fuse', 'fuseLen', 'breaker', 'breakerMs', 'breakerCount', 'lint', 'listBadges', 'fastPathStatic', 'htmlMemo', 'htmlMemoMaxEntries', 'htmlMemoMaxMB', 'streamingIncremental', 'adaptive', 'frameStats', 'streamingParagraphCache', 'boost', 'cardCheck', 'sanitizeMemo', 'schema'];
         assert.deepEqual(Object.keys(r.current.initial).filter(k => !added.includes(k)), Object.keys(r.baseline.initial));
         // ⑤ is on by default since it stores in IndexedDB instead of the chat file (0.5.0)
         for (const [k, v] of Object.entries(r.baseline.initial)) if (k !== 'persist') assert.equal(r.current.initial[k], v, `default ${k}`);
@@ -579,7 +579,7 @@ test('unchanged vs baseline: settings, controls, toggles, /regexperf and ⑤ cle
         // ⑥ verifies a script's first fast-path runs against SillyTavern's callback, so those runs execute the regex twice
         assert.deepEqual({ ...r.current.toggled, rerun: Math.min(r.current.toggled.rerun, 1) }, r.baseline.toggled);
         // ⑤ now stores the formatted HTML (h) in an IndexedDB row instead of the after-regex text (v / same) in the chat
-        assert.deepEqual(r.current.stored, ['at,chat,h,id,k,n']);
+        assert.deepEqual(r.current.stored, ['at,chat,h,id,k,n,s,sk'], 'a row holds the HTML and, since 0.10.0, the sanitized HTML and its key');
         assert.deepEqual(r.current.storedInChat, [], 'nothing is written into the chat');
         assert.deepEqual(r.baseline.storedInChat, ['k', 'same']);
         // the argument help grew with the new verbs; SillyTavern shows it as HTML (0.8.0: escaped and translated)
@@ -880,7 +880,7 @@ test('⑨ HTML cache: a re-render reuses the formatted HTML (the converter sees 
 test('⑨ with ⑤: the finished HTML is stored (h) and serves the chat when it opens again', async ({ each }) => {
     const r = (await each('htmlMemo', { persist: true }, { variants: ['current'] })).current;
     assert.deepEqual(r.stored, [null, null, null], 'nothing is written into the chat');
-    assert.deepEqual(r.rows, ['at,chat,h,id,k,n'], 'one row: the volatile message and the reasoning are not stored');
+    assert.deepEqual(r.rows, ['at,chat,h,id,k,n,s,sk'], 'one row, with its sanitized HTML: the volatile message and the reasoning are not stored');
     assert.ok(r.fromChat[1] < 10, `served from the row read back from IndexedDB (${r.fromChat[1]} chars converted)`);
     assert.equal(r.fromChat[0], r.first[0]);
     assert.ok(r.persistHits >= 1);
@@ -1179,7 +1179,7 @@ test('⑤ rows: messages with the same text in other places keep a row each, and
 test('"Measure on this chat" stores no ⑤ rows or ⑨ entries for the messages it renders', async ({ each }) => {
     const r = (await each('measureStoresNothing', null, { variants: ['current'] })).current;
     assert.equal(r.measured, true);
-    assert.deepEqual(r.before, { rows: 5, html: 5 });
+    assert.deepEqual(r.before, { rows: 5, html: 10 }, 'the 5 messages\' HTML and their sanitized HTML (⑨\'s memory holds both)');
     assert.deepEqual(r.after, r.before);
 });
 
@@ -1919,4 +1919,29 @@ test('a render served from ⑨ runs no script; each display script SillyTavern w
     assert.deepEqual(r.current.bypassed, { 'AI only': 1, 'User only': 2, 'Deep': 2, 'Shared 1, Shared 2': 2, 'Narration': 1 });
     const counted = Object.values(r.current.bypassed).reduce((a, b) => a + b, 0);
     assert.equal(counted, r.none.gets, 'as many skipped runs as SillyTavern alone runs scripts on the same render');
+});
+
+// ---- 0.10.0 ----
+
+test('⑨ sanitized HTML: served renders skip the sanitizer after the first checks; media and hook changes sanitize again; a reopened chat is served from ⑤; a stale hook is caught', async ({ each }) => {
+    const r = await each('keptSanitizing', null, { variants: ['none', 'current'] });
+    const { current: c, none: n } = r;
+    for (const k of ['first', 'second', 'third', 'media', 'back', 'reopened', 'hook', 'after']) assert.deepEqual(c[k].outs, n[k].outs, `${k}: the output is SillyTavern's`);
+    assert.ok(n.second.sanitized === 6 && n.third.sanitized === 6, 'SillyTavern sanitizes every render');
+    assert.equal(c.first.sanitized, 7, 'six messages and the probe');
+    assert.equal(c.second.sanitized, 3, 'served: the first three of the session are checked against the sanitizer');
+    assert.equal(c.third.sanitized, 0, 'served');
+    assert.equal(c.media.sanitized, 7, 'external media forbidden: another key, sanitized again (and a probe)');
+    assert.equal(c.back.sanitized, 0, 'allowed again: the earlier results');
+    assert.equal(c.reopened.sanitized, 0, 'a chat opened afresh is served from the sanitized HTML in its ⑤ rows');
+    assert.equal(c.hook.sanitized, 7, 'a hook added: sanitized again');
+    assert.match(c.hook.outs[0], /<b class="h">/);
+    // a hook that follows its own state serves stale output until a sampled check (1 in 64) meets it; then the cache is off
+    const caught = c.stale.findIndex(out => out.endsWith('<!--q-->'));
+    assert.ok(caught > 0, `stale renders before the check: ${caught}`);
+    assert.ok(c.stale.slice(caught).every(out => out.endsWith('<!--q-->')), 'every render after the check is sanitized');
+    assert.ok(c.after.outs.every(out => out.endsWith('<!--q-->')));
+    assert.equal(c.warnings, 1);
+    assert.equal(c.pipeline.off, true);
+    assert.equal(c.pipeline.fallbacks, 1);
 });

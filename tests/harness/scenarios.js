@@ -872,7 +872,7 @@ export async function persistKey(h) {
 
 /** ⑤ budget: beyond persistDbMaxMB (all chats) the rows stored longest ago are dropped first. */
 export async function persistBudget(h) {
-    applyProfile(h, { persist: true, persistDbMaxMB: 1, persistMaxLen: 100000 });
+    applyProfile(h, { persist: true, persistDbMaxMB: 1, persistMaxLen: 100000, sanitizeMemo: false }); // rows of the HTML alone, for the arithmetic
     await useScripts(h, [script({ findRegex: '/x/g', replaceString: 'y', markdownOnly: true })]);
     const body = 'x'.repeat(24000); // each row is ≈48 KB (2 bytes a character): 1 MB holds 21, the trim stops at 90%
     h.st.setState({ chat: Array.from({ length: 26 }, (_, i) => msg(`${i} ${body}`)) });
@@ -1240,7 +1240,7 @@ export async function measureAsync(h) {
 
 /** Feature list 1.3. ⑤ usage is kept incrementally and matches a full scan of the chat. */
 export async function persistAccounting(h) {
-    applyProfile(h, { persist: true, persistDbMaxMB: 1 });
+    applyProfile(h, { persist: true, persistDbMaxMB: 1, sanitizeMemo: false }); // rows of the HTML alone, for the arithmetic
     // rows other pages of this run left behind would be counted in "all chats": start from an empty database (the
     // extension closes its connection on versionchange and opens the new database on its next use)
     await new Promise(ok => { const req = indexedDB.deleteDatabase('regex_perf_kit'); req.onsuccess = req.onerror = req.onblocked = () => ok(); });
@@ -4305,4 +4305,57 @@ export async function servedRenders(h) {
     const j = await json(h);
     const bypassed = j ? Object.fromEntries(j.rows.map(r => [r.name, r.bypassed])) : null;
     return { first, second, gets, bypassed, htmlHits: j?.pipeline.htmlHits ?? null };
+}
+
+// ---- 0.10.0 ----
+
+/**
+ * ⑨'s kept sanitized HTML: served renders skip the sanitizer after the checked ones; another key (external media
+ * allowed or not, a hook added) sanitizes again; a page that opens the chat afresh is served from the ⑤ rows; a hook
+ * whose output follows state it does not announce is caught by the sampled check, which turns the cache off.
+ */
+export async function keptSanitizing(h) {
+    applyProfile(h, { persist: true });
+    await useScripts(h, [script({ findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true })]);
+    h.st.setState({ chat: Array.from({ length: 6 }, (_, i) => msg(`m${i} **b** <script>x()</script>`)) });
+    const c = h.st.counters;
+    const pass = () => {
+        const before = c.sanitize;
+        const outs = h.st.chat.map((m, i) => h.st.messageFormatting(m.mes, m.name, false, false, i));
+        return { outs, sanitized: c.sanitize - before };
+    };
+    const r = {};
+    r.first = pass(); // every message, and the probe once
+    r.second = pass(); // served: the first three are checked
+    r.third = pass();
+    h.st.power_user.forbid_external_media = true; // SillyTavern's hooks would remove external media now: another key
+    r.media = pass();
+    h.st.power_user.forbid_external_media = false;
+    r.back = pass(); // the earlier key: served
+    // a page opening the chat afresh: ⑨'s memory empty, the rows read back from IndexedDB
+    await settle(h);
+    const id = h.st.chatId;
+    h.st.setState({ chatId: 'elsewhere-' + id });
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    h.st.setState({ chatId: id });
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    await settle(h);
+    const root = panel();
+    if (root) {
+        setControl(root, 'rpk_htmlMemo', false);
+        setControl(root, 'rpk_htmlMemo', true);
+    }
+    r.reopened = pass();
+    h.st.DOMPurify.addHook('afterSanitizeAttributes', (out) => out.replace(/<b>/g, '<b class="h">')); // a hook added: everything sanitized again
+    r.hook = pass();
+    let mark = 'p';
+    h.st.DOMPurify.addHook('afterSanitizeElements', (out) => `${out}<!--${mark}-->`);
+    pass();
+    mark = 'q'; // the hook's output changes, the hooks do not: only the check can tell
+    r.stale = [];
+    for (let k = 0; k < 15; k++) r.stale.push(pass().outs[0]);
+    r.after = pass();
+    r.pipeline = (await json(h))?.pipeline.sanitized ?? null;
+    r.warnings = h.warnings.filter(w => w.includes('sanitized HTML differed')).length;
+    return r;
 }

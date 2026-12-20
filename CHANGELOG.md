@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.10.0 — 2026-12-20
+
+Why this release: measured with the real showdown and DOMPurify instead of the harness's stand-ins, 87% of a chat reopened from ⑤ was DOMPurify, which this extension had left to run on every render.
+
+### Speed
+
+- ⑨ "Also reuse the sanitized HTML" (on by default): the sanitized HTML is kept with ⑨'s HTML, within ⑨'s limits, and saved in ⑤'s rows, then served instead of sanitizing again. A chat of 100 messages reopened on a fresh page: 242 ms without the extension, 126 ms with 0.9.0, 19 ms now. Rows of ⑤ hold the sanitized HTML too, so the same storage limit keeps about half as many messages.
+
+### Safety of the kept result
+
+- It is served only under a key of everything DOMPurify's output depends on: the input, the config, DOMPurify's version, every change to its hooks or config through its API, whether external media is allowed for the open character or group, and what the hooks make of a fixed probe (so a SillyTavern update that changes them makes everything anew). A kept result is the sanitizer's own output for that exact input.
+- A hook of another extension whose output follows state of its own cannot be seen by any key: the first three results served in a session and 1 in 64 after are compared with DOMPurify's own; one difference turns the option off for the session, with a console warning. The panel's line on stored HTML says how often sanitizing was reused, and when it stopped.
+- Until 0.9.0 the README said sanitizing was not skipped on purpose; the reason given (external media allowances) is part of the key now.
+
+### Tests
+
+- 1 new case (204). The DOMPurify stand-in of the harness takes hooks.
+
 ## 0.9.0 — 2026-12-20
 
 Why this release: the regex stage was no longer where a long chat spent its time. Streaming converted and sanitized the whole reply on every update, opening a chat computed its first render even with every result stored, and a render served from a stored result still went through every script.

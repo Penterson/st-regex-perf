@@ -68,13 +68,21 @@ export function updateMessageBlock(messageId, message) {
 }
 /** Prints the open chat again; counted for the tests. */
 export async function reloadCurrentChat() { counters.reloadChat++; }
-/** DOMPurify stand-in: the same object SillyTavern.libs.DOMPurify points at, so the extension can wrap sanitize(). */
+/**
+ * DOMPurify stand-in: the same object SillyTavern.libs.DOMPurify points at, so the extension can wrap sanitize(). A hook
+ * here gets the output string (and the config) and returns it changed: enough to make the output depend on the hooks.
+ */
+const purifyHooks = [];
 export const DOMPurify = {
     sanitize(s, config) {
         counters.sanitize++;
         counters.sanitizeChars += String(s).length;
-        return String(s).replace(/<script[\s\S]*?<\/script>/gi, '');
+        let out = String(s).replace(/<script[\s\S]*?<\/script>/gi, '');
+        for (const fn of purifyHooks) out = fn(out, config);
+        return out;
     },
+    addHook(_entryPoint, fn) { purifyHooks.push(fn); },
+    removeAllHooks() { purifyHooks.length = 0; },
 };
 const fixMarkdown = (s) => s;
 const canUseNegativeLookbehind = () => true;

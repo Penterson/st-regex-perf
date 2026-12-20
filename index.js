@@ -66,6 +66,7 @@ const SETTINGS = {
     breakerMs: { def: 500, min: 50, max: 60000 },
     breakerCount: { def: 3, min: 1, max: 100 },
     htmlMemo: { def: true, hooks: true }, // ⑨
+    sanitizeMemo: { def: true, hooks: true, under: 'htmlMemo' }, // ⑨ also the sanitized HTML (and ⑤ saves it)
     htmlMemoMaxEntries: { def: 2000, min: 0, max: 1e6 },
     htmlMemoMaxMB: { def: byMemory(8, 16, 32), min: 0, max: 4096 },
     boost: { def: true }, // ⑩
@@ -1989,6 +1990,8 @@ const pipe = {
     paraPasses: 0, // ④ paragraph cache: streaming renders split at a paragraph boundary
     paraHits: 0, // of those, renders that reused the finished paragraphs' HTML
     paraFallbacks: 0, // messages whose split render differed from a whole one
+    sanHits: 0, // ⑨ renders whose sanitizing was served from a kept result
+    sanFallbacks: 0, // kept sanitized HTML that differed from DOMPurify's own (the cache is off for the session after one)
     loadMs: 0, // how long opening the chat rendered (the burst that ended at the last CHAT_CHANGED)
 };
 let passT0 = null; // at our BEFORE_REGEX hook (null outside a timed pass)
@@ -2009,12 +2012,113 @@ const avgPassMs = () => {
     return full > 0 ? pipeTotal() / full : 0;
 };
 
+// ⑨ the sanitized HTML: SillyTavern sanitizes every message it shows, a stored one too, and DOMPurify was most of a
+// served render (87% of a chat reopened from ⑤). Its output is kept under a key of everything it depends on: the input,
+// the config, DOMPurify's version, its hooks and config (any change through its API starts afresh), whether external
+// media is allowed for the open character or group (SillyTavern's hooks remove it otherwise), and what the hooks make
+// of a fixed probe (a SillyTavern update that changes them changes the key). A hook of another extension whose output
+// depends on its own state is what such a key cannot see: the first served results of a session and 1 in SAN_SAMPLE
+// after are compared with DOMPurify's own, and one difference turns this off for the session.
+let sanPass = null; // {media, id, key, store}: the pass being sanitized (BEFORE_REGEX to the sanitizer)
+let sanEpoch = 0; // bumped by every change to DOMPurify's hooks or config
+let sanOff = false;
+let sanServed = 0;
+const SAN_VERIFY = 3;
+const SAN_SAMPLE = 64;
+const SAN_PREFIX = '\u0005'; // its entries in ⑨'s memory, within ⑨'s limits
+// no external URL: SillyTavern's media hook would warn about it
+const SAN_PROBE = '<p class="a" title="t">x <a href="#y" target="z">l</a><custom-style>p{color:red}</custom-style><x-y>a\nb</x-y><img src="data:," alt="i"><span style="color:red" onclick="x()">s</span><script>bad()</script><svg><use href="#u"></use></svg><details open><summary>s</summary>d</details></p>';
+const sanProbes = new Map(); // epoch, version, media and config -> the probe's output, hashed
+/** Whether SillyTavern's hooks keep external media for the open character or group (isExternalMediaAllowed()), and which it is. */
+function mediaSig(context) {
+    const pu = powerUserSettings ?? {};
+    const entity = context.groupId ? String(context.groupId) : context.characters?.[context.characterId]?.avatar ?? null;
+    const has = (list) => Array.isArray(list) && list.includes(entity);
+    const allowed = entity && has(pu.external_media_allowed_overrides) ? true : entity && has(pu.external_media_forbidden_overrides) ? false : !pu.forbid_external_media;
+    return (allowed ? '1:' : '0:') + entity;
+}
+/** The config as a key part, null for one whose output is not a string or that holds what JSON cannot tell apart. */
+function configSig(config) {
+    if (config.RETURN_DOM || config.RETURN_DOM_FRAGMENT || config.RETURN_TRUSTED_TYPE || config.IN_PLACE) return null;
+    let plain = true;
+    const json = JSON.stringify(config, (k, v) => {
+        if (typeof v === 'function' || (v && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) !== Object.prototype)) plain = false;
+        return v;
+    });
+    return plain ? json : null;
+}
+/** Bumps sanEpoch whenever another extension (or SillyTavern) changes DOMPurify's hooks or config. */
+function watchPurify(purify) {
+    for (const name of ['addHook', 'removeHook', 'removeHooks', 'removeAllHooks', 'setConfig', 'clearConfig']) {
+        const orig = purify[name];
+        if (typeof orig !== 'function') continue;
+        purify[name] = function () {
+            sanEpoch++;
+            return orig.apply(this, arguments);
+        };
+    }
+}
+/**
+ * The sanitized HTML of a display pass, kept or made and kept; undefined to sanitize as usual. From ⑨'s memory, else
+ * from the message's ⑤ row (a page opened afresh); a new result goes to both.
+ */
+function sanitizeKept(purify, orig, sp, dirty, config) {
+    const cs = configSig(config);
+    if (cs === null) return undefined;
+    const base = sanEpoch + '\u0000' + (purify.version ?? '') + '\u0000' + sp.media + '\u0000' + cs;
+    let probe = sanProbes.get(base);
+    if (probe === undefined) {
+        probe = fnv1a(String(orig.call(purify, SAN_PROBE, config)));
+        setCapped(sanProbes, base, probe, 64);
+    }
+    const sk = fnv1a(base) + probe + ':' + hash64(dirty) + ':' + dirty.length;
+    const row = sp.id !== null ? persistMem.get(sp.id) : undefined;
+    const own = row?.k === sp.key ? row : undefined; // the row holds this message's current result
+    const inMemory = htmlMemo.get(SAN_PREFIX + sk)?.value;
+    const kept = inMemory ?? (own?.sk === sk ? own.s : undefined);
+    let out;
+    if (kept !== undefined) {
+        sanServed++;
+        if (sanServed > SAN_VERIFY && sanServed % SAN_SAMPLE !== 0) {
+            out = kept;
+        } else {
+            out = orig.call(purify, dirty, config);
+            if (out !== kept) {
+                sanOff = true;
+                pipe.sanFallbacks++;
+                console.warn('[RegexPerf] ⑨ kept sanitized HTML differed from DOMPurify\'s own (a hook whose output depends on more than its input?): sanitizing every render for this session', { expected: String(out).slice(-200), got: kept.slice(-200) });
+                return out;
+            }
+        }
+        pipe.sanHits++;
+    } else {
+        out = orig.call(purify, dirty, config);
+    }
+    if (typeof out !== 'string' || !sp.store) return out;
+    // kept where it is missing: ⑨'s memory (not for a result read from the row: the row holds it), and the message's
+    // row, which ⑨ can have written anew without it
+    if (kept === undefined) {
+        const size = (sk.length + out.length) * 2;
+        const maxBytes = cfg.htmlMemoMaxMB * MB;
+        if (size <= maxBytes) {
+            htmlMemo.set(SAN_PREFIX + sk, out, size);
+            htmlMemo.trim(cfg.htmlMemoMaxEntries, maxBytes);
+        }
+    }
+    if (own && own.sk !== sk && cfg.persist && out.length <= cfg.persistMaxLen) {
+        const { id, chat, at, n, ...fields } = own; // eslint-disable-line no-unused-vars -- set anew by storePersisted()
+        storePersisted(sp.id, { ...fields, s: out, sk });
+    }
+    return out;
+}
+
 let sanitizeWrapped = false;
-/** Wraps DOMPurify.sanitize() to close the timing of a display pass; the output is untouched. */
+/** Wraps DOMPurify.sanitize() to close the timing of a display pass, and serves ⑨'s kept sanitized HTML. */
 function wrapSanitize() {
     const purify = globalThis.SillyTavern?.libs?.DOMPurify ?? globalThis.DOMPurify;
     if (!purify || typeof purify.sanitize !== 'function' || sanitizeWrapped) return;
     const orig = purify.sanitize;
+    watchPurify(purify);
     purify.sanitize = function (dirty, config) {
         if (passT2 === null || !config?.MESSAGE_SANITIZE) return orig.apply(this, arguments);
         const t2 = passT2;
@@ -2022,7 +2126,16 @@ function wrapSanitize() {
         const t3 = performance.now();
         const view = paraSplit; // ④ paragraph cache: the finished paragraphs are sanitized once
         paraSplit = null;
+        const sp = sanPass;
+        sanPass = null;
         let out;
+        if (view === null && sp !== null && !sanOff && cfg.htmlMemo && cfg.sanitizeMemo && typeof dirty === 'string') {
+            try {
+                out = sanitizeKept(this, orig, sp, dirty, config);
+            } catch (e) {
+                fault(t`The sanitized HTML cache`, e);
+            }
+        }
         if (view !== null && paraHeadPre !== null && dirty.startsWith(paraHeadPre) && dirty.charCodeAt(paraHeadPre.length) === 10) {
             try {
                 out = paragraphSanitize(this, orig, view, dirty, config);
@@ -2451,6 +2564,7 @@ function resetPass() {
     resetPassKeepTiming();
     passT0 = passTk = passT1 = passT2 = null;
     passHit = null;
+    sanPass = null;
     paraSplit = paraHeadPre = null;
 }
 /** Cleared at AFTER_MARKDOWN; the pass timing stays for the sanitize wrapper. */
@@ -2606,6 +2720,8 @@ function installPersistHooks() {
         if (wantPersist) loadPersisted(context);
         const key = keyFor(mes, c, msg, context);
         const id = wantPersist && persistChatKey !== null ? persistIdOf(key) : null;
+        // the sanitizer of this pass: keeps nothing for a measurement, nor where the pass turns out volatile (AFTER_MARKDOWN)
+        if (wantHtml && cfg.sanitizeMemo && !sanOff) sanPass = { media: mediaSig(context), id, key, store: !measurePass };
         if (wantHtml) {
             const hit = htmlMemo.get(key);
             if (hit) {
@@ -2673,6 +2789,7 @@ function installPersistHooks() {
         const p = pending;
         const volatile = passVolatile;
         resetPassKeepTiming();
+        if (volatile && sanPass) sanPass.store = false;
         if (passT0 !== null) passT2 = now; // closed by the sanitize wrapper
         if (hit !== null) return hit;
         if (p?.html && !volatile) {
@@ -2865,6 +2982,7 @@ function pipelineSummary() {
         htmlStores: pipe.htmlStores,
         htmlSavedMs: Math.max(0, pipe.htmlHits * avgPassMs() - pipe.htmlHitMs), // a hit still pays the placeholder markdown and the sanitizing
         paragraph: { passes: pipe.paraPasses, hits: pipe.paraHits, fallbacks: pipe.paraFallbacks },
+        sanitized: { hits: pipe.sanHits, fallbacks: pipe.sanFallbacks, off: sanOff }, // ⑨'s kept sanitized HTML
         converterWrapped: showdownWrapped, // the ⑨ placeholder and the ④ paragraph cache need the converter's makeHtml wrapped
         avgPassMs: avgPassMs(),
         loadMs: pipe.loadMs,
@@ -2876,7 +2994,8 @@ const faultText = () => (inert
     ? t`⚠ Stopped after ${faultLog.count} internal errors: SillyTavern runs as without this extension until the page is reloaded. First: ${faultLog.first.where}: ${faultLog.first.message}`
     : t`⚠ Internal errors: ${faultLog.count}, each handled as SillyTavern alone would. First: ${faultLog.first.where}: ${faultLog.first.message}`);
 const pipeText = (p) => t`Display renders timed: ${p.full}, ${fmtMs(p.totalMs)} ms: regex ${p.regexPct}%, markdown ${p.markdownPct}%, sanitizing ${p.sanitizePct}%, this extension's own lookups ${p.hookPct}%`;
-const htmlText = (p) => t`Renders shown from stored HTML: ${p.htmlHits} (⑨ ${p.htmlHits - p.savedHits}, ⑤ ${p.savedHits}), about ${fmtMs(p.htmlSavedMs)} ms saved`;
+const htmlText = (p) => t`Renders shown from stored HTML: ${p.htmlHits} (⑨ ${p.htmlHits - p.savedHits}, ⑤ ${p.savedHits}), about ${fmtMs(p.htmlSavedMs)} ms saved`
+    + (p.sanitized.hits ? ' ' + t`(sanitizing reused ${p.sanitized.hits} times)` : '') + (p.sanitized.off ? ' ' + t`(sanitized HTML no longer reused this session: a result differed)` : '');
 const paraText = (p) => t`④ paragraph cache: ${p.paragraph.hits} streaming renders reused the finished paragraphs' HTML and converted the last paragraph only (${p.paragraph.passes} renders were split)`
     + (p.paragraph.fallbacks ? ' ' + t`(${p.paragraph.fallbacks} messages went back to whole renders)` : '');
 /** The stutter figures in words: late frames, long tasks and the display renders inside them. */
@@ -3091,7 +3210,7 @@ function watchNextChat() {
 function storePersisted(id, fields) {
     const at = persistLastAt = Math.max(Date.now(), persistLastAt + 1);
     const row = { id, chat: persistChatKey, at, n: 0, ...fields };
-    row.n = (id.length + row.k.length + (row.h?.length ?? 0) + (row.v?.length ?? 0) + 40) * 2;
+    row.n = (id.length + row.k.length + (row.h?.length ?? 0) + (row.v?.length ?? 0) + (row.s?.length ?? 0) + (row.sk?.length ?? 0) + 40) * 2;
     const old = persistMem.get(id);
     persistMem.set(id, row);
     persistMemBytes += row.n - (old?.n ?? 0);
@@ -3959,7 +4078,10 @@ const settingsHtml = () => `
         </div>
         ${feature('rpk_fuse', t`⑦ Fuse: skip very long inputs for risky patterns`, t`A pattern the analyzer flags for catastrophic backtracking is not run on inputs longer than the limit under Limits (20,000 characters by default): that text is shown as it is. Off by default, as it changes the result.`)}
         ${feature('rpk_breaker', t`⑧ Circuit breaker: turn off a script that keeps running long`, t`After the set number of runs over the set time (3 runs over 500 ms by default), the script is skipped for the rest of the session, with an Undo in the toast and in the table. The script itself is never changed. Off by default.`)}
-        ${feature('rpk_htmlMemo', t`⑨ Reuse the formatted HTML (HTML cache)`, t`When a message is rendered again unchanged (swipes, re-renders, scrolling back), the HTML made last time is reused: regex scripts and markdown are both skipped, only the sanitizer runs. Memory-only, limited under Limits; with ⑤ on, the HTML is saved in the browser's IndexedDB too. A message whose text, scripts, names or markdown settings changed is formatted again.`)}
+        <div class="rpk-feature-group">
+        ${feature('rpk_htmlMemo', t`⑨ Reuse the formatted HTML (HTML cache)`, t`When a message is rendered again unchanged (swipes, re-renders, scrolling back, reopening a chat), the HTML made last time is reused: regex scripts and markdown are both skipped. Memory-only, limited under Limits; with ⑤ on, the HTML is saved in the browser's IndexedDB too. A message whose text, scripts, names or markdown settings changed is formatted again.`)}
+        ${feature('rpk_sanitizeMemo', t`Also reuse the sanitized HTML`, t`SillyTavern sanitizes (DOMPurify) every message it shows, a stored one too, and that is most of what a reused render still costs. The sanitized HTML is kept with ⑨'s (and saved with ⑤'s) under a key of what it depends on: the input, the sanitizer's version, hooks and settings, and whether external media is allowed for the open character or group. The first results of a session and 1 in 64 after are compared with the sanitizer's own; one difference turns this off for the session, with a console warning.`, { sub: true })}
+        </div>
         ${feature('rpk_boost', t`⑩ Run slow patterns in a faster way`, t`Two shapes of pattern cost far more than they need to. One that begins with "anything" ([\\s\\S]*&lt;/think&gt;) is tried again from every character after its last possible match: the run stops there. One that repeats a choice between characters (.|\\s)* can freeze the page: it runs as one character class. The result is exactly the same.`)}
       </div>
       <div class="rpk-note" id="rpk_persist_note"></div>
@@ -4273,7 +4395,7 @@ function bindUi() {
         showDependents();
     };
     /** What a dimmed option says: the feature it belongs to that is off (the nearest one). */
-    const OFF_NOTES = { profiler: () => t`(① off)`, memo: () => t`(③ off)`, streamingSkip: () => t`(④ off)`, streamingThrottle: () => t`(compromise off)`, fastPath: () => t`(⑥ off)` };
+    const OFF_NOTES = { profiler: () => t`(① off)`, memo: () => t`(③ off)`, streamingSkip: () => t`(④ off)`, streamingThrottle: () => t`(compromise off)`, fastPath: () => t`(⑥ off)`, htmlMemo: () => t`(⑨ off)` };
     /** Dims the options of a feature that is off, with a note naming it; an option keeps its own setting meanwhile. */
     const showDependents = () => {
         for (const key of SWITCHES) {
