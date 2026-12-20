@@ -944,6 +944,22 @@ test('④ paragraph cache: in compromise mode the converter and the sanitizer se
     assert.match(on.current.text, /^④ paragraph cache: \d+ streaming renders reused the finished paragraphs' HTML and converted the last paragraph only \(\d+ renders were split\)$/m);
 });
 
+for (const mode of ['rest', 'live']) {
+    test(`④ paragraph cache without the compromise (${mode === 'rest' ? 'display scripts resting, the default' : '④ off'}): the converter and the sanitizer see the last paragraph only, every live render as without it`, async ({ each }) => {
+        const on = await each('streamParagraphs', { on: true, mode }, { variants: ['none', 'current'] });
+        const off = (await each('streamParagraphs', { on: false, mode }, { variants: ['current'] })).current;
+        assert.deepEqual(on.current.outs, off.outs, 'every live render equals the whole conversion in the same mode');
+        if (mode === 'live') assert.deepEqual(on.current.outs, on.none.outs, 'and, with ④ off, plain SillyTavern');
+        assert.equal(on.current.finalOut, on.none.finalOut);
+        assert.deepEqual(on.current.warnings, [], 'no split render disagreed with a whole one');
+        assert.ok(on.current.paragraph.passes >= 8 && on.current.paragraph.fallbacks === 0, JSON.stringify(on.current.paragraph));
+        assert.deepEqual(off.paragraph, { passes: 0, hits: 0, fallbacks: 0 });
+        const last = on.current.steps.length - 1;
+        assert.ok(on.current.chars[last] < off.chars[last] / 3, `converted ${on.current.chars[last]} of ${off.chars[last]} characters on the last tick`);
+        assert.ok(on.current.sanChars[last] < off.sanChars[last] / 3, `sanitized ${on.current.sanChars[last]} of ${off.sanChars[last]} characters on the last tick`);
+    });
+}
+
 test('④ paragraph cache: a conversion that depends on the whole text fails the first self-check, and the message goes back to whole renders', async ({ each }) => {
     const r = await each('streamParagraphs', { on: true, converter: 'numbered' }, { variants: ['none', 'current'] });
     assert.deepEqual(r.current.outs, r.none.outs, 'the checked render returned the whole conversion');
@@ -1050,6 +1066,8 @@ test('⑤ in SillyTavern\'s order: a chat printed before its CHAT_CHANGED gets i
     assert.equal(r.firstRenderHits, 0, 'without a head start the first pass only starts the read');
     assert.equal(r.nextRenderHits, 2, 'the next render is served');
     assert.equal(r.headStartHits, 3, 'rows read while #chat was empty serve the first render');
+    assert.equal(r.openChatHits, 2, 'the id set after clearChat()\'s own awaits (openCharacterChat): the read starts then, and serves the first render');
+    assert.equal(r.selectCharacterHits, 3, 'no id at the clear, then the next character\'s (selectCharacterById): the same');
     assert.equal(r.rowsAfter, 5, 'no row was filed under another chat');
 });
 
@@ -1887,4 +1905,18 @@ test('"Measure on this chat" keeps ⑩\'s rewrite of a pattern whose backtrackin
     const r = (await each('measureEased', null, { variants: ['current'] })).current;
     assert.ok(r.ms < 500, `the measurement took ${r.ms} ms: the features-off pass ran the pattern without ⑩`);
     assert.match(r.result, /This chat \(3 messages\)/);
+});
+
+// ---- 0.9.0 ----
+
+test('a render served from ⑨ runs no script; each display script SillyTavern would have run (placement, depth) counts a skipped run', async ({ each }) => {
+    const r = await each('servedRenders', null, { variants: ['none', 'current'] });
+    assert.deepEqual(r.current.first, r.none.first);
+    assert.deepEqual(r.current.second, r.none.second);
+    assert.equal(r.current.gets, 0, 'a served render reaches no script');
+    assert.equal(r.current.htmlHits, 4);
+    // messages 0 (AI, depth 3), 1 (user, 2), 2 (narrator, 1), 3 (user, 0); "Shared 1" and "Shared 2" run one after the other on one pattern
+    assert.deepEqual(r.current.bypassed, { 'AI only': 1, 'User only': 2, 'Deep': 2, 'Shared 1, Shared 2': 2, 'Narration': 1 });
+    const counted = Object.values(r.current.bypassed).reduce((a, b) => a + b, 0);
+    assert.equal(counted, r.none.gets, 'as many skipped runs as SillyTavern alone runs scripts on the same render');
 });

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 — 2026-12-20
+
+Why this release: the regex stage was no longer where a long chat spent its time. Streaming converted and sanitized the whole reply on every update, opening a chat computed its first render even with every result stored, and a render served from a stored result still went through every script.
+
+### Speed
+
+- Streaming: the paragraph cache works in the default mode (④ resting the display scripts), without the compromise and with ④ off, for the reply and its reasoning. SillyTavern formats the whole reply on every update; markdown and the sanitizer now see the paragraph being written only, so an update late in a long reply no longer costs more than one early on. A 5300-character reply in 221 updates: 252 ms → 86 ms of formatting, the last 50 updates 1.60 ms → 0.46 ms each (harness converter; real showdown and DOMPurify cost more per character, so the saving grows). Its self-check (the first three split renders compared with whole ones) and its fallback are as before.
+- Opening a chat: ⑤ starts reading the chat's stored results as soon as SillyTavern sets the next chat's id, while it fetches the chat file, instead of at the first render. Both of SillyTavern's paths set the id after `clearChat()`, so until now the first render after opening a chat was always computed and only the next one served. A chat of 120 messages opened on a fresh page: 104 ms → 28 ms for its first render (76 ms without the extension).
+- A render served from ⑨ or ⑤ hands the regex stage an empty text, on which SillyTavern runs no script. A placeholder used to go through every display script: its find pattern's macros, the engine's cache, a replace. The skipped runs are counted in the hook, per script, by the placement and depth SillyTavern would have used. Warm re-render of the benchmark chat: 25.3 ms → 16.9 ms (0.67 of 0.8.1, 0.33 of no extension).
+
+### Reports
+
+- The JSON rows have `bypassed`: the runs a stored result stood in for, per script.
+
+### Tests
+
+- 3 new cases (203) and two new checks in the chat-switch case, all failing on 0.8.1. The test of a throw between the hooks throws where a served render can still throw.
+
 ## 0.8.1 — 2026-12-20
 
 Why this release: with some scripts the extension froze the page, or slowed it down, where SillyTavern alone did not. Two of its own checks ran a script's pattern on text or at places SillyTavern never runs it on.

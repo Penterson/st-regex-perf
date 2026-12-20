@@ -976,21 +976,24 @@ export async function bypassStuck(h) {
     h.st.setState({ chat: [msg('x')] });
     const render = () => h.st.messageFormatting(h.st.chat[0].mes, h.st.chat[0].name, false, false, 0);
     const out = [render(), render()]; // the second render is served from ⑤
-    const inst = h.engine.RegexProvider.instance;
-    const prev = inst.get.bind(inst);
+    // messageFormatting()'s own code between the hooks throws once (a served render runs no script that could): the
+    // hooks' errors are caught by SillyTavern's MessageFormatter, this one reaches the caller
+    const orig = String.prototype.replaceAll;
     let armed = true;
-    inst.get = (s) => {
-        if (armed) {
+    String.prototype.replaceAll = function (find, ...rest) {
+        if (armed && find === '\\begin{align*}') {
             armed = false;
             throw new Error('boom');
         }
-        return prev(s);
+        return orig.call(this, find, ...rest);
     };
     let threw = false;
     try {
         render();
     } catch {
         threw = true;
+    } finally {
+        String.prototype.replaceAll = orig;
     }
     await Promise.resolve(); // the next task: a generation builds its prompt
     out.push(threw, h.engine.getRegexedString('p', P.AI, { isPrompt: true }), render());
@@ -1721,8 +1724,10 @@ export async function streamIncremental(h, { incremental }) {
  * sanitizer see the paragraph being written; every live render equals plain SillyTavern's. With the 'numbered' converter
  * (whose output depends on the whole text) the first checked render disagrees and the message goes back to whole renders.
  */
-export async function streamParagraphs(h, { on, converter = 'para' }) {
-    applyProfile(h, { streamingThrottle: true, streamingThrottleMs: 0, streamingParagraphCache: on, htmlMemo: false, memo: false });
+export async function streamParagraphs(h, { on, converter = 'para', mode = 'compromise' }) {
+    // compromise: display scripts format the finished lines; rest: ④ alone (the default); live: ④ off
+    const modes = { compromise: { streamingThrottle: true, streamingThrottleMs: 0 }, rest: { streamingThrottle: false }, live: { streamingSkip: false } };
+    applyProfile(h, { ...modes[mode], streamingParagraphCache: on, htmlMemo: false, memo: false });
     h.st.setConverter(converter);
     await useScripts(h, [script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true })]);
     h.st.setState({ chat: [msg('')] });
@@ -1928,6 +1933,24 @@ export async function persistChatOrder(h) {
     r.headStartHits = (await hits()) - h0;
     await h.eventSource.emit(h.event_types.CHAT_CHANGED);
     await settle(h);
+    // to A as SillyTavern really does it: clearChat() empties #chat and still awaits its own saves, so the id of the
+    // previous chat (openCharacterChat) or none (selectCharacterById) holds for a moment; then the id, the fetch, the print
+    for (const [name, between] of [['openChat', chatB], ['selectCharacter', undefined]]) {
+        const [to, texts2] = name === 'openChat' ? [chatA, texts.A] : [chatB, texts.B];
+        chatEl.append(document.createElement('div'));
+        chatEl.replaceChildren();
+        h.st.setState({ chatId: between });
+        await sleep(40);
+        h.st.setState({ chatId: to, chat: texts2.map(t => msg(t)) });
+        await sleep(60); // the fetch of the chat file
+        await settle(h);
+        clearHtml();
+        h0 = await hits();
+        renderAll();
+        r[name + 'Hits'] = (await hits()) - h0;
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+        await settle(h);
+    }
     r.rowsAfter = (await idbRows(h, { all: true })).filter(x => x.chat.endsWith(':' + chatA) || x.chat.endsWith(':' + chatB)).length;
     return r;
 }
@@ -4248,4 +4271,38 @@ export async function measureEased(h) {
     const t0 = performance.now();
     await h.commands.regexperf.callback({}, 'measure');
     return { ms: performance.now() - t0, result: panel(true).querySelector('#rpk_measure_result')?.textContent ?? '' };
+}
+
+// ---- 0.9.0 ----
+
+/**
+ * A render served from ⑨ or ⑤ runs no script: getRegexedString() gets an empty text. Each display script SillyTavern
+ * would have run on the message (its placement and depth) still counts the run as skipped.
+ */
+export async function servedRenders(h) {
+    await useScripts(h, [
+        script({ scriptName: 'AI only', findRegex: '/a/g', replaceString: 'A', markdownOnly: true, placement: [P.AI] }),
+        script({ scriptName: 'User only', findRegex: '/u/g', replaceString: 'U', markdownOnly: true, placement: [P.USER] }),
+        script({ scriptName: 'Deep', findRegex: '/d/g', replaceString: 'D', markdownOnly: true, placement: [P.AI, P.USER], minDepth: 2 }),
+        script({ scriptName: 'Prompt', findRegex: '/p/g', replaceString: 'P', promptOnly: true, placement: [P.AI, P.USER] }),
+        script({ scriptName: 'Shared 1', findRegex: '/s/g', replaceString: 'S', markdownOnly: true, placement: [P.AI] }),
+        script({ scriptName: 'Shared 2', findRegex: '/s/g', replaceString: 'S', markdownOnly: true, placement: [P.AI] }),
+        script({ scriptName: 'Narration', findRegex: '/n/g', replaceString: 'N', markdownOnly: true, placement: [P.SLASH] }),
+    ]);
+    h.st.setState({ chat: [msg('a u d p s n 0'), msg('a u d p s n 1', { is_user: true }), msg('a u d p s n 2', { extra: { type: 'narrator' } }), msg('a u d p s n 3', { is_user: true })] });
+    const render = () => h.st.chat.map((m, i) => h.st.messageFormatting(m.mes, m.name, false, m.is_user, i));
+    const first = render();
+    const inst = h.engine.RegexProvider.instance;
+    const get = inst.get;
+    let gets = 0;
+    inst.get = function (...args) { gets++; return get.apply(this, args); };
+    let second;
+    try {
+        second = render(); // served from ⑨
+    } finally {
+        inst.get = get;
+    }
+    const j = await json(h);
+    const bypassed = j ? Object.fromEntries(j.rows.map(r => [r.name, r.bypassed])) : null;
+    return { first, second, gets, bypassed, htmlHits: j?.pipeline.htmlHits ?? null };
 }

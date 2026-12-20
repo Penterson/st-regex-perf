@@ -54,7 +54,7 @@ const SETTINGS = {
     streamingThrottle: { def: false, id: 'rpk_stream_throttle', hooks: true, under: 'streamingSkip' }, // ④ compromise mode
     streamingThrottleMs: { def: 500, min: 50, max: 60000 },
     streamingIncremental: { def: true, hooks: true, under: 'streamingThrottle' }, // ④ compromise: line-local scripts run on the new lines only
-    streamingParagraphCache: { def: true, hooks: true, under: 'streamingThrottle' }, // ④ compromise: markdown and sanitizing on the last paragraph only
+    streamingParagraphCache: { def: true, hooks: true }, // ④ markdown and sanitizing of a streamed reply on its last paragraph only (④ on or off)
     persist: { def: true, hooks: true }, // ⑤
     persistMaxLen: { def: 60000, min: 0, max: 1e8 },
     persistDbMaxMB: { def: 64, min: 1, max: 4096 }, // ⑤ all chats together
@@ -1002,7 +1002,7 @@ const fastOf = (key, template, replaceString, trims, named) => ({
     verify: VERIFY_RUNS,
 });
 
-/** @type {{map: Map<string, object>, dynamic: object[], invalid: object[], counts: object, depthRules: number[][], version: string, displayVersion: string, snapshot: object[], names: string[] | null, live: Set<string>} | null} */
+/** @type {{map: Map<string, object>, dynamic: object[], invalid: object[], counts: object, depthRules: number[][], display: object[], version: string, displayVersion: string, snapshot: object[], names: string[] | null, live: Set<string>} | null} */
 let infoCache = null;
 let infoCurrent = false; // compared with SillyTavern's script lists in this synchronous burst of calls, see ensureInfo()
 let infoBuilds = 0; // in the JSON report
@@ -1176,6 +1176,7 @@ function buildInfo(groups) {
     const displayParts = [macroState]; // the parts that can change a display result: the ⑤ key's version
     const written = []; // [regexString, key] of every script: the strings get() receives for them
     const depthRules = []; // [min, max] of display scripts with depth limits, for the ⑤ key
+    const display = []; // {info, placement, min, max} per display script, in order: what a ⑨/⑤ hit stands in for
 
     for (const { origin, list, runs } of groups) {
         if (!runs) continue;
@@ -1271,6 +1272,7 @@ function buildInfo(groups) {
             const min = !isNaN(s.minDepth) && s.minDepth !== null && s.minDepth >= -1 ? Number(s.minDepth) : -Infinity;
             const max = !isNaN(s.maxDepth) && s.maxDepth !== null && s.maxDepth >= 0 ? Number(s.maxDepth) : Infinity;
             if (s.markdownOnly && (min > -Infinity || max < Infinity)) depthRules.push([min, max]);
+            if (s.markdownOnly) display.push({ info, placement: listOf(s.placement), min, max });
             // a dynamic pattern is versioned by its raw form and how its macros go in: its compiled form can change on every rebuild
             const part = [isDynamic ? mode + s.findRegex : re.source, re.flags, replaceString, trimSig, String(!!s.markdownOnly), String(!!s.promptOnly), String(min), String(max), String(s.placement)].join('\u0003');
             // (with names only it changes with them, and can become another script's pattern: the wrappers are linked again)
@@ -1319,7 +1321,9 @@ function buildInfo(groups) {
         stat.ids = info.ids;
         for (const id of info.ids) statById.set(id, stat);
     }
-    return { map, dynamic, invalid, counts, depthRules, version, displayVersion: fnv1a(displayParts.join('\u0003')), snapshot: snapshotOf(groups), names: dynamic.some(d => d.exact) ? [st.name1, st.name2] : null, live: new Set([...map.values()].map(info => info.statKey)) };
+    // a later script sharing a pattern takes over its wrapper's info: the display entries follow
+    for (const d of display) d.info = map.get(keyOf({ source: d.info.source, flags: d.info.flags })) ?? d.info;
+    return { map, dynamic, invalid, counts, depthRules, display, version, displayVersion: fnv1a(displayParts.join('\u0003')), snapshot: snapshotOf(groups), names: dynamic.some(d => d.exact) ? [st.name1, st.name2] : null, live: new Set([...map.values()].map(info => info.statKey)) };
 }
 
 // ---- Instrumented RegExp ----
@@ -2066,7 +2070,7 @@ let showdownWrapped = false; // the converter in use is wrapped (in the JSON rep
  * Wraps makeHtml() of the converter messageFormatting() is about to call. showdown sets makeHtml as an own property of
  * each Converter and SillyTavern remakes the converter in reloadMarkdownProcessor(), so this runs before every markdown
  * stage. On a ⑨ hit the placeholder is returned unconverted (showdown's cost is mostly per call, so a hit would
- * otherwise still pay most of the markdown stage); in a ④ compromise pass the paragraph cache converts the paragraph
+ * otherwise still pay most of the markdown stage); while a reply streams the paragraph cache converts the paragraph
  * being written only. Everything else passes through.
  */
 function ensureShowdownWrapped() {
@@ -2184,8 +2188,8 @@ function observeLongTasks() {
     } catch { longTaskObserver = null; }
 }
 
-// ⑨ HTML cache: key (see keyFor) -> the HTML at our AFTER_MARKDOWN hook. A hit returns a placeholder at BEFORE_REGEX,
-// so regex is bypassed and markdown runs on a few characters; the stored HTML takes over at AFTER_MARKDOWN and
+// ⑨ HTML cache: key (see keyFor) -> the HTML at our AFTER_MARKDOWN hook. A hit returns an empty text at BEFORE_REGEX,
+// so no script runs, and a placeholder at AFTER_REGEX, so markdown runs on a few characters; the stored HTML takes over at AFTER_MARKDOWN and
 // DOMPurify still runs on it. Least recently used entries go first, by count and by estimated size.
 const HTML_PLACEHOLDER = 'rpk';
 class Lru {
@@ -2242,7 +2246,7 @@ function pipeVersion() {
 const paraViews = new Map(); // stream key -> {messageId, sep, tailStart, head, html, pre, san, checks, sanChecks, off}
 const PARA_MARK = '\uE000'; // between the two HTML parts, taken out by our AFTER_MARKDOWN hook
 const PARA_VERIFY = 3;
-let streamKey = null; // the ④ compromise key of the message this pass formats
+let streamKey = null; // the key of the streamed message this pass formats (streamKeyOf()), null for any other
 let paraSplit = null; // the paragraph-cache entry this pass split its markdown with, until the sanitizer
 let paraHeadPre = null; // the finished paragraphs' HTML after our AFTER_MARKDOWN hook: where the sanitizer splits
 const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'area', 'base', 'col', 'embed', 'source', 'track', 'wbr', 'param']);
@@ -2457,13 +2461,15 @@ function resetPassKeepTiming() {
     pending = streamView = streamTail = streamKey = passChName = passStatic = passStaticTrim = passMessageId = htmlHit = null;
 }
 
+/** The key of a streamed message's text: the reply and its reasoning stream apart. */
+const streamKeyOf = (c) => c.messageId + (c.isReasoning ? 'r' : 'm');
+
 /**
  * ④ compromise mode for the streamed message: display scripts format the completed lines at most every
  * streamingThrottleMs; in between, the last formatted lines are reused and the rest is shown raw.
  */
 function streamPass(mes, c) {
-    const key = c.messageId + (c.isReasoning ? 'r' : 'm');
-    streamKey = key;
+    const key = streamKeyOf(c);
     const view = streamViews.get(key);
     const now = performance.now();
     // the last line is still being written (and any ``` / ~~~ fence SillyTavern appends to balance it)
@@ -2503,13 +2509,48 @@ function keyFor(mes, c, msg, context) {
     return hash64(mes) + ':' + mes.length + placement + ':' + fnv1a(String(c.ch_name ?? c.characterName)) + '|' + RESULT_FORMAT + ':' + displayVersion + depths + ':' + statics + ':' + pipeVersion();
 }
 
-/** Shows stored HTML (source: 'html' ⑨, 'persist' ⑤; at: when it was made): regex is bypassed and it takes over at AFTER_MARKDOWN. */
-function serveHtml(html, source, at) {
+/**
+ * Shows stored HTML (source: 'html' ⑨, 'persist' ⑤; at: when it was made): it takes over at AFTER_MARKDOWN. The regex
+ * stage gets an empty text, on which getRegexedString() runs no script at all (a placeholder still went through every
+ * one: its find pattern's macros, the engine's cache, a replace), and AFTER_REGEX hands on the placeholder.
+ */
+function serveHtml(html, source, at, c, msg, chat) {
     bypass = source;
     bypassOld = at < statsSince;
     htmlHit = html;
     passHit = source;
-    return HTML_PLACEHOLDER;
+    countBypass(c, msg, chat, source, bypassOld);
+    return '';
+}
+
+const PLACEMENT = engine.regex_placement ?? { USER_INPUT: 1, AI_OUTPUT: 2, SLASH_COMMAND: 3, REASONING: 6 };
+/**
+ * A stored result stands in for the display scripts SillyTavern would have run on the message: those of its placement
+ * and depth, as getRegexedString() picks them. Each counts a run skipped, as run() counts one that is bypassed.
+ */
+function countBypass(c, msg, chat, source, old) {
+    if (extensionSettings.disabledExtensions?.includes('regex')) return; // no script would have run
+    const placement = c.isReasoning ? PLACEMENT.REASONING : c.isUser ? PLACEMENT.USER_INPUT : msg.extra?.type === 'narrator' ? PLACEMENT.SLASH_COMMAND : PLACEMENT.AI_OUTPUT;
+    const depth = msg.is_system ? null : depthAt(chat, c.messageId); // a hidden message has none: no depth limit applies
+    for (const { info, placement: where, min, max } of ensureInfo().display) {
+        if (!where.includes(placement) || (depth !== null && (depth < min || depth > max))) continue;
+        const stat = statOfInfo(info);
+        stat.bypass++;
+        if (source === 'html') stat.htmlBypass++;
+        if (old) stat.unseen++;
+    }
+    statsDirty = true;
+}
+/** The stat a script's runs count on; one no run has linked yet gets what wrapperFor() would give it. */
+function statOfInfo(info) {
+    const stat = getStat(info.statKey, info);
+    if (stat.needle === null) {
+        const { safe, probe } = analysisOf(info);
+        Object.assign(stat, { name: info.name, ids: info.ids, needle: info.needle, redos: info.redos, safe, probe });
+        if (info.raw) stat.src = info.raw;
+        for (const id of info.ids) statById.set(id, stat);
+    }
+    return stat;
 }
 
 // The hooks sit right at the stage boundaries, so the stored results hold what the regex scripts and markdown made, and
@@ -2548,6 +2589,9 @@ function installPersistHooks() {
         const sp = liveStream();
         if (!sp && c.messageId === streamSkippedMsg) streamSkippedMsg = null; // the streamed message's final render
         if (sp && sp.messageId === c.messageId) { // it changes every tick: ④ or nothing; other messages are served as usual
+            // SillyTavern formats the whole reply on every tick: the paragraph cache converts and sanitizes its last
+            // paragraph only, whether display scripts rest (④) or not
+            streamKey = streamKeyOf(c);
             if (!cfg.streamingSkip) return mes;
             streamSkippedMsg = c.messageId; // see rerenderSkipped()
             const out = cfg.streamingThrottle ? streamPass(mes, c) : mes;
@@ -2566,7 +2610,7 @@ function installPersistHooks() {
             const hit = htmlMemo.get(key);
             if (hit) {
                 if (id !== null && !measurePass && persistMem.get(id)?.k !== key && hit.value.length <= cfg.persistMaxLen) storePersisted(id, { k: key, h: hit.value }); // ⑤ learns it too
-                return serveHtml(hit.value, 'html', hit.at);
+                return serveHtml(hit.value, 'html', hit.at, c, msg, context.chat);
             }
         }
         if (wantPersist) {
@@ -2581,7 +2625,7 @@ function installPersistHooks() {
                 }
                 if (wantHtml) { // without ⑨ its HTML is not shown: the message is formatted again
                     persistStats.hits++;
-                    return serveHtml(String(e.h), 'persist', e.at);
+                    return serveHtml(String(e.h), 'persist', e.at, c, msg, context.chat);
                 }
             }
         }
@@ -2597,7 +2641,7 @@ function installPersistHooks() {
         const p = pending; // null after a hit
         try {
             ensureShowdownWrapped(); // the markdown stage comes next
-            if (htmlHit !== null) return mes; // the placeholder passes through
+            if (htmlHit !== null) return HTML_PLACEHOLDER; // the regex stage got an empty text (serveHtml()): the placeholder goes on
             if (tail !== null) {
                 if (view) view.out = mes;
                 return mes + tail;
@@ -3006,10 +3050,14 @@ function loadPersisted(context) {
     })();
 }
 
+const NEXT_CHAT_WAIT_MS = 3000; // how long after #chat was emptied the next chat's id is looked for
+const NEXT_CHAT_POLL_MS = 16;
+let nextChatTimer = 0;
 /**
- * SillyTavern empties #chat and sets the next chat's id before it fetches and prints that chat. Reading the rows then
- * lets them serve the first render, as far as IndexedDB answers before the chat file arrives; and the renders from here
- * on are the opening of a chat, whatever was rendered just before (a reply that streamed, another chat).
+ * SillyTavern empties #chat, sets the next chat's id once clearChat() is done (selectCharacterById() the character,
+ * openCharacterChat() the chat file), then fetches the chat file and prints it. The rows are read as soon as that id
+ * is set, so IndexedDB answers while the file is fetched and the first render is served from them; and the renders from
+ * here on are the opening of a chat, whatever was rendered just before (a reply that streamed, another chat).
  */
 function watchChatClear() {
     const el = document.getElementById('chat');
@@ -3017,8 +3065,26 @@ function watchChatClear() {
     new MutationObserver(() => {
         if (el.firstElementChild) return;
         passLastEnd = lastCall = -Infinity;
-        setTimeout(loadPersisted, 0);
+        watchNextChat();
     }).observe(el, { childList: true });
+}
+/**
+ * Starts reading the rows of the chat SillyTavern opens next, as soon as its id is set: one that is not the chat whose
+ * rows are in memory, or not the one open at the clear (until then the previous chat's id can still be set).
+ */
+function watchNextChat() {
+    clearTimeout(nextChatTimer);
+    if (!hooksAvailable || !settings.persist) return;
+    const was = persistChatKeyNow();
+    const until = performance.now() + NEXT_CHAT_WAIT_MS;
+    const look = () => {
+        nextChatTimer = 0;
+        const context = ctx();
+        const key = persistChatKeyNow(context);
+        if (key !== null && (key !== persistChatKey || key !== was)) loadPersisted(context); // a no-op where a render read it already
+        else if (performance.now() < until) nextChatTimer = setTimeout(look, NEXT_CHAT_POLL_MS);
+    };
+    nextChatTimer = setTimeout(look, 0);
 }
 
 /** Keeps a message's result: in memory at once, in IndexedDB at the next flush. */
@@ -3310,7 +3376,7 @@ function buildReportData() {
         lint: lintRows().map(row => ({ script: row.info.name, ids: row.info.ids, rule: row.rule, text: row.text, fixable: !!row.fix })),
         rows: s.rows.map((r, i) => ({
             rank: i + 1, name: r.name, pattern: r.src, runs: r.calls, totalMs: r.totalMs, avgMs: avgMs(r), maxMs: r.maxMs, replacerMs: r.replMs,
-            matched: r.matched, changed: r.changed, skips: r.skipped, hits: r.hits, streamSkips: r.streamSkipped, fastRuns: r.fast, boostedRuns: r.boosted, incrementalRuns: r.incremental,
+            matched: r.matched, changed: r.changed, skips: r.skipped, hits: r.hits, streamSkips: r.streamSkipped, bypassed: r.bypass, fastRuns: r.fast, boostedRuns: r.boosted, incrementalRuns: r.incremental,
             sampled: (!!settings.profilerSampling && r.seen > SAMPLE_AFTER) || s.pipe.light, // runs, totals, matched and changed are scaled from 1 run in 8 (64 when adaptive)
             redos: r.redos, fused: r.fused, broken: r.broken, tripped: r.tripped,
             literal: r.needle?.terms ?? [], literalReason: r.needle?.reason ?? null, minLength: r.needle?.minLen ?? 0, warnings: warnings(r), spike: spikeData(r.spike), spikes: r.spikes.map(spikeData),
@@ -3882,9 +3948,9 @@ const settingsHtml = () => `
         </div>
         <div class="rpk-feature-group">
         ${feature('rpk_streaming', t`④ Rest display scripts while streaming`, t`While a reply is being generated, "Alter Chat Display" scripts are skipped and applied once when it finishes. This removes most streaming lag.`)}
+        ${feature('rpk_streamingParagraphCache', t`Paragraph cache: convert and sanitize the last paragraph only`, t`SillyTavern converts and sanitizes the whole reply on every streaming update. While a reply (or its reasoning) streams, the HTML of its finished paragraphs (up to the last blank line outside code fences, lists, quotes and tables) is kept, so markdown and the sanitizer run on the paragraph being written: the cost of an update no longer grows with the reply. Works with ④ on or off. The first renders are compared with a whole conversion; on any difference the message goes back to whole renders, with a console warning. Dropped when the generation ends.`, { sub: true })}
         ${feature('rpk_stream_throttle', t`Compromise: keep formatting the finished lines`, t`With ④ on, display scripts still format the lines that are already complete, at most once per interval (0.5 s by default, under Limits). The line being written stays raw; the finished reply gets every script.`, { sub: true })}
         ${feature('rpk_streamingIncremental', t`Incremental: run line-local scripts on the new lines only`, t`In compromise mode, a script whose matches cannot cross a line break (no \\n, \\s, [^…] or dotAll, no ^ or $ without the m flag; the g flag is required) formats only the lines added since its last run and reuses the rest. The first runs are compared with a full run; on any difference the script goes back to full runs.`, { sub: true })}
-        ${feature('rpk_streamingParagraphCache', t`Paragraph cache: convert and sanitize the last paragraph only`, t`In compromise mode, while a reply streams, the HTML of its finished paragraphs (up to the last blank line outside code fences, lists, quotes and tables) is kept, so markdown and the sanitizer run on the paragraph being written. The first renders are compared with a whole conversion; on any difference the message goes back to whole renders, with a console warning. Dropped when the generation ends.`, { sub: true })}
         </div>
         ${feature('rpk_persist', t`⑤ Save results in the browser (persistent cache)`, t`Stores each displayed message's result in the browser's IndexedDB, so reopening the chat skips the work. Keyed by the chat and a hash of the message; recomputed automatically when a script, a name or a markdown setting changes. Beyond the size under Limits the results stored longest ago are dropped first. With ⑨ on, the finished HTML is stored, so markdown is skipped too.`)}
         <div class="rpk-feature-group">
