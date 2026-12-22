@@ -150,19 +150,49 @@ export const TEMPLATES = [
  * old .* heuristic flagged are not risks by themselves.
  */
 export const REDOS = [
-    ['(x+)+', '', 'exp'], ['(a|a)+', '', 'exp'], ['(\\w|\\d)+', '', 'exp'], ['(\\s*\\n){3,}', 'g', 'exp'], ['^(\\s*\\w+)*$', '', 'exp'],
-    ['(a*)*', '', 'exp'], ['(?:ab|a)+b', '', 'exp'], ['(\\d+)+$', '', 'exp'], ['([a-z]+)*', '', 'exp'], ['(.+)+x', '', 'exp'],
-    ['(?:\\s|\\t)+', '', 'exp'], ['(?:\\w+\\s?)+!', '', 'exp'], ['(a|ab)+', '', 'exp'], ['x(\\s*\\s*)*y', '', 'exp'], ['(?:a+){2,}', '', 'exp'],
-    ['<(.*)*>', '', 'exp'], ['(x+x+)+y', '', 'exp'], ['(?:a|b+)*', '', 'exp'], ['((a*))+', '', 'exp'],
-    ['\\s*\\s*', '', 'poly'], ['.*.*', '', 'poly'], ['[\\s\\S]*?[\\s\\S]*', '', 'poly'], ['\\w*\\w*', '', 'poly'], ['a+a+', '', 'poly'], ['[ab]*b*c', '', 'poly'],
-    ['abc', '', null], ['<status>([\\s\\S]*?)<\\/status>', 'g', null], ['\\*\\*(.+?)\\*\\*', 'g', null], ['^#+ (.*)$', 'gm', null], ['[^<]*', '', null],
-    ['(a|b)+', '', null], ['\\d+\\s+\\w+', '', null], ['(?:foo|bar)x', '', null], ['a+b+', '', null], ['[ \\t]+$', 'gm', null], ['(.|\\n)*', '', null],
+    ['(x+)+!', '', 'exp'], ['(a|a)+!', '', 'exp'], ['(\\w|\\d)+!', '', 'exp'], ['(\\s*\\n){3,}!', 'g', 'exp'], ['^(\\s*\\w+)*$', '', 'exp'],
+    ['(a*)*!', '', 'exp'], ['(?:ab|a)+b', '', 'exp'], ['(\\d+)+$', '', 'exp'], ['([a-z]+)*!', '', 'exp'], ['(.+)+x', '', 'exp'],
+    ['(?:\\s|\\t)+!', '', 'exp'], ['(?:\\w+\\s?)+!', '', 'exp'], ['(a|ab)+!', '', 'exp'], ['x(\\s*\\s*)*y', '', 'exp'], ['(?:a+){2,}!', '', 'exp'],
+    ['<(.*)*>', '', 'exp'], ['(x+x+)+y', '', 'exp'], ['(?:a|b+)*!', '', 'exp'], ['((a*))+!', '', 'exp'],
+    ['\\s*\\s*!', '', 'poly'], ['.*.*!', '', 'poly'], ['[\\s\\S]*?[\\s\\S]*!', '', 'poly'], ['\\w*\\w*!', '', 'poly'], ['a+a+!', '', 'poly'], ['[ab]*b*c', '', 'poly'],
+    ['abc', '', null], ['<status>([\\s\\S]*?)<\\/status>', 'g', null], ['\\*\\*(.+?)\\*\\*', 'g', null], ['^#+ (.*)$', 'gm', null], ['[^<]*!', '', null],
+    ['(a|b)+!', '', null], ['\\d+\\s+\\w+', '', null], ['(?:foo|bar)x', '', null], ['a+b+!', '', null], ['[ \\t]+$', 'gm', null], ['(.|\\n)*!', '', null],
     ['\\bOOC:\\s*(.*)$', 'gim', null], ['(?<who>\\w+) waves', 'g', null], ['<br\\s*\\/?>', 'gi', null], ['\\p{L}+-\\d+', 'u', null],
-    ['x[\\s\\S]*?\\d{3}', 'g', null], ['(a+){1,5}', '', null], ['(?:ab)+', '', null], ['[\\s\\S]*', '', null], ['.*', '', null], ['(.+?)\\n', '', null],
+    ['x[\\s\\S]*?\\d{3}', 'g', null], ['(?:ab)+!', '', null], ['[\\s\\S]*!', '', null], ['.*!', '', null], ['(.+?)\\n', '', null],
     ['("|\')(.*?)\\1', '', null], ['\\[(.*?)\\]', 'g', null], ['(?:<summary>)([\\s\\S]*?)(?:<\\/summary>)', 'g', null], ['(?=a+)+b', '', null],
     // a round cannot end anywhere but at its delimiter: linear, or quadratic over the starting points at most
-    ['(?:.*\\n)+END', 'g', null], ['(?:- .*\\n)+END', 'g', null], ['(?:[^\\S\\n]*\\n){3,}', 'g', null], ['(?:<br\\s*\\/?>\\s*)+$', 'gi', null], ['(?:<[^>]+>\\s*)+$', 'g', null],
+    ['(?:.*\\n)+END', 'g', null], ['(?:- .*\\n)+END', 'g', null], ['(?:[^\\S\\n]*\\n){3,}!', 'g', null], ['(?:<br\\s*\\/?>\\s*)+$', 'gi', null], ['(?:<[^>]+>\\s*)+$', 'g', null],
     ['(?:\\w+\\s)+END', 'g', null], ['(?:"[^"]*"\\s*)+$', 'g', null], ['(?:\\w+,\\s*)+\\w+!', 'g', 'poly'],
+    // a loop at the end that needs 4 rounds or more fails by itself where the text has fewer
+    ['<status>(?:\\s*.*\\n){12}', 'g', 'exp'], ['(?:.*\\s*\\n){10}', 'g', 'exp'],
+    // nothing after the loop that could fail: the first way through is taken, and no other is tried
+    ['(x+)+', '', null], ['(a|ab)+', '', null], ['\\s*\\s*', '', null], ['a+a*b?', '', null], ['(\\n\\s*){3,}', 'g', null], ['(?:\\n\\s*)+', 'g', null], ['(\\w+\\s?)+', 'g', null],
+    ['(?:\\s|<br>|\\n)+', 'gi', null], ['\\n+\\s*', 'g', null], ['(\\b\\w+\\b)(?:\\s+\\1)+', 'g', null], ['(\\b\\w+\\b)(?:\\s+\\1)+!', 'g', null],
+    ['(?:(a+)+b)*', '', 'exp'], ['(?:a+){20,}', '', 'exp'], ['(x+)+(?=y)', '', 'exp'], ['a(?=(x+)+y)', '', 'exp'], ['a(?!(?:\\w+\\s?)+:)', '', 'exp'],
+    // up to n rounds, and repeats of no fixed length inside a loop
+    ['(a+){1,5}', '', null], ['(a+){1,3}!', '', null], ['(a+){1,5}!', '', 'exp'], ['(?:.*\\n?){1,5}<end>', 'g', 'exp'], ['(\\w+\\s?){1,10}:', 'g', 'exp'], ['(?:\\d{1,3},?)+%', 'g', 'exp'],
+    ['(?:- ?.*\\n)+END', 'g', 'exp'], ['(?:\\w+(?:ed)?\\s)+!', 'g', 'exp'], ['(?:(?:c{1,3}b){1,3})+!', '', 'exp'],
+    ['(?:\\d{3},)+%', 'g', null], ['(?:ab?)+!', '', null], ['(?:\\w\\s?)+!', '', null], ['(?:.\\n?)+!', '', null], ['(?:\\d{1,3},)+%', 'g', null],
+    ['<(\\w+)(?:\\s+[\\w-]+(?:="[^"]*")?)*>', 'g', null],
+    // a choice inside a round, read with what follows it: "c" is both a quoted value and a bare one
+    ['<(\\w+)(?:\\s+[\\w-]+(?:=(?:"[^"]*"|[^\\s>]+))?)*>', 'g', 'exp'], ['x(?:(?:\\s|\\n)-)+:', '', 'exp'], ['(?:(?:https?|http):\\/\\/\\S+\\s)+!', '', 'exp'],
+    ['(?:- (?:\\*\\*|\\*)\\w+\\n)+!', 'g', null], ['(?:(?:foo|bar)-)+!', '', null], ['(?:(?:"[^"]*"|\\d+),)+!', '', null],
+    // <b\b is not the start of <br; without the \b it is
+    ['(?:<\\/?(?:b|br|i)\\b[^>]*>\\s*)+$', 'gi', null], ['(?:\\b(?:a|an|the)\\b[^.\\n]*\\.)+!', 'g', null], ['(?:<\\/?(?:b|br|i)[^>]*>\\s*)+$', 'gi', 'exp'],
+    ['(?:^(?:HP|HP Max)\\b[^\\n]*\\n)+<end>', 'gm', 'exp'],
+    // a backreference ends a run only where its group always has text, and none of the run's own characters
+    ['^(["\'*]?)(?:\\w+\\1\\s?)+:', 'm', 'exp'], ['@(\\*{0,2})(?:\\w+\\s?\\1)+:', '', 'exp'], ['(["“*])(?:.*?\\1)+】', '', 'exp'], ['(?<q>["“*])(?:.*?\\k<q>)+】', '', 'exp'],
+    ['<div(?:\\s+\\w+=(["\'])[^"\']*\\1)*>', 'g', null], ['(["\'])?(?:\\w+\\1)+!', '', 'exp'], ['(?:(x)?\\w+\\1)+!', '', 'exp'],
+    ['(?:(\\w+)\\1)+:', '', 'exp'], ['(?:(a)|b)(?:\\w+\\1)+:', '', 'exp'], ['(\\*\\*?)(?:\\w+\\1\\s?)+:', '', null], ['(?<m>\\*\\*?)(?:\\w+\\k<m>\\s?)+:', '', null],
+    // nothing after the loop, but the text can run out before the last round it needs
+    ['Items:(?:\\n- (?:\\w+\\s?)+){2,}', '', 'exp'], ['Items:(?:\\n- (?:\\w+\\s?)+){2}', '', 'exp'], ['(?:\\r?\\n\\s*){2,}', 'g', null], ['(?:\\*\\*.+?\\*\\*\\s*){2,}', 'g', null],
+    ['(?:^>\\s*.*\\n?){2,}', 'gm', 'poly'], ['((?:^[^:\\n]+:\\s*.+\\n?){2,})', 'gm', 'poly'], ['(?:^>\\s*.*\\n?){2,}!', 'gm', 'exp'], ['(?:^>\\s*.*\\n?){20,}', 'gm', 'exp'],
+    // without the u flag, an emoji is two characters
+    ['💬(?:.*?💬)+】', '', 'exp'], ['x(?:[🌸💕]+\\s?)+!', '', 'exp'], ['x(?:[🌸💕]+\\s?)+!', 'u', 'exp'], ['(?:💬[^💬\\n]*)+】', '', null], ['(?:💬[^💬\\n]*)+】', 'u', null],
+    // the pattern's own characters belong to what . and a negated class match
+    ['【(?:.*?。)+】', 'g', 'exp'], ['(?:[^\\n]*[，。！？])+\\n', 'g', 'exp'], ['(?:[^\\n]*\\u3002)+\\n', 'g', 'exp'], ['(?:.*상태.*)+끝', 'g', 'exp'], ['(?:[^。]*。)+】', 'g', null],
+    // what can be missing between two repeats
+    ['\\s*,?\\s*;', 'g', 'poly'], ['x\\s*,?\\s*,?\\s*;', 'g', 'poly'], ['\\s*\\n?\\s*<br>', 'g', 'poly'], ['\\s*,\\s*;', 'g', null],
 ];
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);

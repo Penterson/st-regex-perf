@@ -7,9 +7,9 @@ import { CASES, EASED, fuzz, fuzzBoost, runCases } from './harness/needle-fuzz.j
 register('data:text/javascript,' + encodeURIComponent(`
 const stub = (code) => ({ url: 'data:text/javascript,' + encodeURIComponent(code), shortCircuit: true });
 export async function resolve(specifier, context, next) {
-    if (specifier.endsWith('/regex/engine.js')) return stub('class P { get() {} clear() {} } export const RegexProvider = { instance: new P() }; export const getRegexScripts = () => [];');
+    if (specifier.endsWith('/regex/engine.js')) return stub('class P { get() {} clear() {} } export const RegexProvider = { instance: new P() };');
     if (specifier.endsWith('/utils.js')) return stub('export const regexFromString = () => undefined;');
-    if (specifier.endsWith('/script.js')) return stub('export let converter; export function updateMessageBlock() {}');
+    if (specifier.endsWith('/script.js') || specifier.endsWith('/extensions.js')) return stub('');
     return next(specifier, context);
 }`));
 globalThis.SillyTavern = {

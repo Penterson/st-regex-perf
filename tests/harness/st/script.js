@@ -15,6 +15,7 @@ export let streamingProcessor = null;
 export let chatId = 'harness-' + Math.random().toString(36).slice(2); // a chat of its own per page, so ⑤'s IndexedDB rows never cross between tests
 export let groupId;
 export let groups = [];
+export let displayVersion = 'SillyTavern 1.20.1';
 export const power_user = {
     user_prompt_bias: '', show_user_prompt_bias: true,
     auto_fix_generated_markdown: false, encode_tags: false, allow_name2_display: true,
@@ -49,6 +50,7 @@ export function setConverter(mode) { converterMode = mode; }
 export function Converter() {
     const extensions = []; // a function of the output, as a showdown 'output' extension would be
     this.addExtension = (fn) => { extensions.push(fn); };
+    this.getAllExtensions = () => ({ language: [], output: extensions.map(filter => ({ type: 'output', filter })) });
     this.makeHtml = function (s) {
         const out = convert(s);
         return extensions.reduce((html, fn) => fn(html), out);
@@ -108,11 +110,14 @@ export function setState(patch) {
     if ('chatId' in patch) chatId = patch.chatId;
     if ('groupId' in patch) groupId = patch.groupId;
     if ('groups' in patch) groups = patch.groups;
+    if ('displayVersion' in patch) displayVersion = patch.displayVersion;
 }
 
 export function saveSettingsDebounced() { counters.saveSettings++; }
 export async function saveChatConditional() { counters.saveChat++; }
 
+/** The chat variables {{getvar::name}} reads; a name can hold a macro itself, as in SillyTavern's macro engine. */
+export const variables = {};
 let rolls = 0;
 /** Restarts the {{random}} sequence. */
 export function reseed() { rolls = 0; }
@@ -128,6 +133,7 @@ const LEGACY = { user: 'user', bot: 'char', char: 'char', group: 'char', charifn
  */
 export function substituteParams(content, options = {}) {
     if (!content) return '';
+    content = String(content).replace(/{{getvar::([^{}]*{{[^{}]*}}[^{}]*)}}/gi, (_, name) => `{{getvar::${substituteParams(name, options)}}}`);
     const o = options && typeof options === 'object' ? options : { name1Override: arguments[1], name2Override: arguments[2] };
     // {{group}} is the members' names (the current group's), {{persona}} the persona description, as SillyTavern resolves them
     const groupNames = () => (groups.find(g => g.id === groupId)?.members ?? []).map(a => characters.find(c => c.avatar === a)?.name ?? a).join(', ');
@@ -138,6 +144,7 @@ export function substituteParams(content, options = {}) {
         const [name, ...args] = body.split('::');
         const key = name.trim();
         if (/^random$/i.test(key)) return post(args.length ? args[rolls++ % args.length] : String(rolls++));
+        if (/^getvar$/i.test(key)) return post(String(variables[args.join('::')] ?? ''));
         if (/^slow$/i.test(key)) { // test-only: a macro that takes 2 ms
             const end = performance.now() + 2;
             while (performance.now() < end) { /* busy */ }

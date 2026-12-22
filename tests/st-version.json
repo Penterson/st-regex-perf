@@ -2,7 +2,7 @@
     "release": {
         "repo": "SillyTavern/SillyTavern",
         "ref": "release",
-        "commit": "210c84f12f8e44d4df1fda517a4f4135da458093",
+        "commit": "591f1ebe607ef8939317be695b4c6235b98ae4fc",
         "files": [
             ".eslintrc.cjs",
             "public/lib/eventemitter.js",

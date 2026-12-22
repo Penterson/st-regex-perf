@@ -6,4 +6,8 @@ export const extension_settings = {
     preset_allowed_regex: {},
 };
 
+/** The installed extensions, as SillyTavern lists them at start. */
+export let extensionNames = ['regex', 'third-party/st-regex-perf'];
+export function setExtensionNames(names) { extensionNames = names; }
+
 export async function writeExtensionField() { }

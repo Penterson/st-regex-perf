@@ -66,6 +66,7 @@
 
 .regex-perf-kit .rpk-pipe-seg {
     overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
     padding: 0 4px;
     box-sizing: border-box;
@@ -345,6 +346,23 @@
     font-weight: 600;
 }
 
+/* the name gives way to its badges, not the other way round */
+.regex-perf-kit .rpk-name {
+    display: flex;
+    align-items: baseline;
+}
+
+.regex-perf-kit .rpk-name > :first-child {
+    flex: 0 1 auto;
+    min-width: 3em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.regex-perf-kit .rpk-badges {
+    flex: 0 0 auto;
+}
+
 .regex-perf-kit .rpk-badge {
     font-family: monospace;
     font-size: 0.85em;
@@ -397,8 +415,14 @@
         color: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 55%, transparent);
     }
 
-    .regex-perf-kit .rpk-past td.rpk-col-name > * {
-        opacity: 0.55;
+    /* many badges go below the name instead of out of its cell */
+    .regex-perf-kit .rpk-name {
+        flex-wrap: wrap;
+    }
+
+    .regex-perf-kit .rpk-badges {
+        flex-shrink: 1;
+        white-space: normal;
     }
 }
 
@@ -449,6 +473,11 @@
     font-size: 0.8em;
     overflow: auto;
     max-height: 70vh;
+}
+
+.rpk-report.rpk-wrap {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 /* cost chips in the Regex extension's own list: in a narrow one the chip gives way to the script's name, whose width

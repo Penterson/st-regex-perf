@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.12.0 — 2026-12-22
+
+Why this release: a pattern that backtracks without end froze the page whenever its chat opened, and nothing here could help. ⑧ counts runs that have ended, the backtracking mark reads a pattern's shape only, and a preset's scripts were not looked at.
+
+### New
+
+- ⑪ Freeze guard (on by default): a worker watches the runs of scripts with a backtracking risk or an earlier run over 50 ms. When one has not come back after 3 s and the tab is closed, the script is off from the next load on, with a toast that names it and the message, until Undo or an edit of its pattern. The other scripts run as before.
+- "Stress-test patterns" (and `/regexperf stress`): runs the pattern of every script that is on in a worker, on texts of 24 to 5000 characters made to make it backtrack, and names those that take over 500 ms. It finds patterns the static mark misses (`.*a.*b`), and the mark's explanation says when a test did not confirm it. The table and the cost chips show `stress`.
+- The check of a character's scripts looks at a preset's too, when a chat opens and when another preset is selected.
+
+### Fixes: what is shown
+
+- Hidden messages with SillyTavern 1.20.1, which counts a depth for them: ⑨ and ⑤ took them to have none, so a hidden message kept its old display after it crossed a script's min or max depth.
+- ⑤'s results outlived a SillyTavern update and a newly installed extension, and old messages kept the HTML made before. SillyTavern's version, the installed extensions, the hooks they put between the regex scripts and markdown and their showdown extensions are part of the key now (rows stored until now are made again once).
+- ⑨ and ⑤ kept serving the HTML of the old value while "Non-markdown strings" held a macro such as `{{getglobalvar::x}}`. Nothing is kept then.
+- A find pattern with a macro inside a macro (`{{getvar::{{char}}_tag}}`, `{{if}}` blocks) could get another script's replacement once its value made the two patterns equal, as could two scripts with changing macros, and one with an escaped brace.
+- A script whose find pattern does not compile until a variable is set (`{{getvar::x}}`) did not apply to messages shown before, as ⑨ and ⑤ had kept them without it.
+- Another extension that formats a text of its own from an AFTER_REGEX hook got it back unformatted while a stored result was shown. One that formats a whole message there turned the message on screen into "rpk".
+- While a reply streamed that repeats a heading, ④'s paragraph cache gave the second one the first one's id (`one` for `one-1`), and one line break was lost where a script took out a block that had closed and a comment followed.
+- ⑥ took a named group called `char`, `user`, `bot` or `group` for SillyTavern's name marker: the script lost its fast path, with a false "disagreed with SillyTavern" warning.
+
+### Fixes: freezes and the backtracking mark
+
+- Patterns with a full-width separator (`【(?:.*?。)+】`) or a counted repeat (`(\w+\s?){1,10}:`) got no backtracking mark, and the lint's search for a second match froze the page on them where SillyTavern alone did not. The analyzer reads the pattern's own characters (an emoji as the two it is without the `u` flag), counted repeats, optional items between two repeats, a choice inside a round (`<a(?:\s\w+=(?:"[^"]*"|\S+))*>`), backreferences, and lookarounds. A pattern too large to read to the end is no longer taken as safe.
+- The searches SillyTavern does not make (the lint's, and the run that confirms an order conflict) no longer rely on that mark alone: they are left out for a pattern with too many ways through. In 50,000 random patterns none of them took long. An order conflict that could not be confirmed is called a possible one.
+- Harmless loops at the end of a pattern, with nothing after them that can fail (`(\s*\n)+`), are no longer called exponential.
+
+### Fixes: ⑤
+
+- The first chat opened after a page load was usually not served, as the database was opened and counted too late, and with "Auto-load Last Chat" never: the hooks were not in place yet. The rows are now read when SillyTavern announces the chat it is about to print, which it waits for. In SillyTavern 1.20.1 with 60 messages auto-loaded: 0 of 60 served before, 60 now, and the print takes 70 to 123 ms instead of 182 to 228 ms.
+- A chat of 500 messages or more opens with the rows of the messages it shows; the rest are read a second later. Reading takes about 0.1 ms a row. In SillyTavern 1.20.1 with 3000 messages the chat is on screen about 175 ms after it is fetched, 275 ms without the extension. A chat opened while old results are being dropped does not wait for that.
+- A chat left and opened again within a moment had its new rows counted twice.
+- After the database was closed while its rows were being counted (another tab deleting it), nothing was stored for the rest of the session.
+
+### Fixes: figures and panel
+
+- The time ② saved counted the replacement, which a run without a match never makes: with a slow macro in it the figure was hundreds of times too high.
+- "Renders shown from stored HTML … saved" is the time those renders took when they were made, not the average of whichever renders were made since, and shows also when every render was served.
+- ① Adaptive sampling reported 0 runs for a script's first 33 runs. It samples display runs only, after a script's first 64.
+- "Last reply's prompt and save" left out nothing of a streamed reply: each update's runs on the growing text were counted. They are not now.
+- An e-mail address in a message (`<a@b.c>`), whose letters showdown encodes at random, turned the reuse of markdown conversions off for the session with a false warning.
+- Order conflicts are found past scripts in between that leave the text alone.
+- A row's stopwatch charged tens of ms to scripts that cost nothing: it renders each message with and without the script in turns, up to three times, and takes the fastest.
+- "Measure on this chat" held up timers, network answers and a chat being opened until its end.
+- The table's badges (⚡, `off`) were cut off beside a long script name and could not be clicked. In a narrow panel they wrap below the name.
+- ⚡ follows its message when an earlier one is deleted; it used to jump to another message.
+- Lint finds `$<name>` with a misspelled group name.
+- `/regexperf off "Name"` takes the quotes, and shows one toast instead of two. The report counted every result ⑤ stored twice. The cost chips no longer say "0 ms" for a script that was never timed. The pipeline bar shows the percentage first where its label is cut. The lint popup wraps long patterns, so the change is in view.
+- Without the MessageFormatter hooks (SillyTavern 1.15 to 1.18) the name-macro options of ③ and ⑥ work; they were shown as locked.
+
+### Speed
+
+- ⑨'s limit of 2000 counts messages again. Since the sanitized HTML and the markdown conversions are kept with it, it held about 666, and a longer chat got no reuse at all with ⑤ off.
+- SillyTavern's context is built once for a chat's print instead of once for every message, and a group's member names are looked up without a search through all characters.
+
+### Cleanup
+
+- Removed: the 16 ms polling for the next chat's id, the bypass branch for stored HTML in the profiler, three copies of ⑨'s store-and-trim code, unused exports of the fuzz test's stubs. Comments that described the behaviour before 0.9.0 are corrected.
+
+### Tests
+
+- 38 new cases (243); those for the fixes above fail on the code before them. The pinned release is SillyTavern 1.20.1. The backtracking analyzer has 75 more hand-checked patterns.
+
 ## 0.11.0 — 2026-12-20
 
 Why this release: editing a display script, renaming or changing a markdown setting makes every message's ⑨ key new, and SillyTavern prints the whole chat again. With the sanitized HTML reused since 0.10.0, showdown converting every message again was most of what that reprint cost, though most messages come out of the regex scripts as before.

@@ -3,9 +3,10 @@
  *
  * RegexProvider.instance.get() is patched to return a RegExp subclass whose [Symbol.replace] adds ① profiler,
  * ② literal prefilter, ③ memo, ④ streaming skip, ⑥ fast path, ⑦ fuse and ⑧ circuit breaker. MessageFormatter hooks add
- * ⑤ a persisted display cache (IndexedDB), ⑨ an HTML cache, ④'s compromise mode (incremental formatting, paragraph
- * cache) and per-stage timing of the display pipeline. ⑩ runs slow pattern shapes in a faster, equivalent way. No
- * SillyTavern core file is modified.
+ * ⑤ a persisted display cache (IndexedDB), ⑨ an HTML cache (also of the sanitized HTML and the markdown conversion), ④'s
+ * compromise mode (incremental formatting) and paragraph cache, and per-stage timing of the display pipeline. ⑩ runs slow
+ * pattern shapes in a faster, equivalent way.
+ * ⑪ keeps a script that froze the page off after a reload. No SillyTavern core file is modified.
  */
 
 // The engine through a namespace: a named export an older SillyTavern lacks would fail the whole module
@@ -15,6 +16,7 @@ import { regexFromString } from '../../../utils.js';
 // For what getContext() lacks (the showdown converter instance, updateMessageBlock()) and what the hot path reads
 // without building one (the chat, the streaming processor).
 import * as st from '../../../../script.js';
+import * as extensionsModule from '../../../extensions.js';
 
 const { RegexProvider, getScriptsByType, SCRIPT_TYPES } = engine;
 const EXTRA_KEY = 'regex_perf_cache'; // where versions before 0.5.0 kept ⑤'s results in the chat file ("Clear saved results" removes them)
@@ -44,7 +46,7 @@ const SETTINGS = {
     frameStats: { def: false }, // ① stutter counters (late frames, long tasks)
     prefilter: { def: true }, // ②
     memo: { def: true }, // ③
-    memoStatic: { def: true, hooks: true, under: 'memo' }, // ③ also scripts whose only macros are {{user}} {{char}} {{persona}} {{group}}
+    memoStatic: { def: true, under: 'memo' }, // ③ also scripts whose only macros are {{user}} {{char}} {{persona}} {{group}}
     memoPostHoc: { def: true, under: 'memo' }, // ③ also inputs with macro syntax outside the matched text
     memoHashKeys: { def: false }, // ③ keyed by hash64(input) + length instead of the input
     memoMaxEntries: { def: 3000, min: 0, max: 1e6 },
@@ -59,7 +61,7 @@ const SETTINGS = {
     persistMaxLen: { def: 60000, min: 0, max: 1e8 },
     persistDbMaxMB: { def: 64, min: 1, max: 4096 }, // ⑤ all chats together
     fastPath: { def: true }, // ⑥
-    fastPathStatic: { def: true, hooks: true, under: 'fastPath' }, // ⑥ also replacements whose only macros are the static ones
+    fastPathStatic: { def: true, under: 'fastPath' }, // ⑥ also replacements whose only macros are the static ones
     fuse: { def: false }, // ⑦ changes the result: off by default
     fuseLen: { def: 20000, min: 1000, max: 1e7 },
     breaker: { def: false }, // ⑧
@@ -71,11 +73,12 @@ const SETTINGS = {
     htmlMemoMaxEntries: { def: 2000, min: 0, max: 1e6 },
     htmlMemoMaxMB: { def: byMemory(8, 16, 32), min: 0, max: 4096 },
     boost: { def: true }, // ⑩
+    freezeGuard: { def: true }, // ⑪
     autoMeasure: { def: false },
     loadHintMs: { def: 3000, min: 100, max: 600000 },
     lint: { def: true },
     listBadges: { def: true },
-    cardCheck: { def: true }, // a toast when a character's scripts can freeze the page or do not compile
+    cardCheck: { def: true }, // a toast when a character's or a preset's scripts can freeze the page or do not compile
 };
 const SCHEMA = 1; // since 0.5.2; settings saved without it are migrated once below
 const defaultSettings = { ...Object.fromEntries(Object.entries(SETTINGS).map(([key, { def }]) => [key, def])), schema: SCHEMA };
@@ -237,6 +240,7 @@ const BAIL = Symbol('bail');
 const BRACE_QUANT = /\{(\d+)(,(\d*))?\}/y;
 const GROUP_PREFIX = /^(?:<?[=!]|[a-z]*(?:-[a-z]*)?:)/; // after "(?": a lookaround, a modifier group, or the ":" of a plain one
 const MATCH_MACRO = /{{match}}/gi; // $0, as runRegexScript() reads it
+const NAMED_REF = /\$<[^>]+>/g;
 const escapeRe = (s) => s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
 
 // ---- Pattern parser ----
@@ -265,35 +269,37 @@ function classEnd(source, i) {
     }
     return j;
 }
-/** A pattern's capturing groups: how many, and whether one has a name. */
+/** A pattern's capturing groups: how many, and their names. */
 function countGroups(source) {
     let count = 0;
-    let named = false;
+    const names = new Set();
     for (let i = 0; i < source.length; i++) {
         if (source[i] === '\\') {
             i++;
         } else if (source[i] === '[') {
             i = classEnd(source, i);
         } else if (source[i] === '(') {
-            const name = /^\?<[^=!]/.test(source.slice(i + 1, i + 4));
-            if (name || source[i + 1] !== '?') count++;
-            named ||= name;
+            const name = /^\?<(?![=!])([^>]*)>/.exec(source.slice(i + 1, i + 200))?.[1];
+            if (name !== undefined || source[i + 1] !== '?') count++;
+            if (name !== undefined) names.add(name);
         }
     }
-    return { count, named };
+    return { count, names };
 }
 
 /**
  * Parses a valid pattern, as V8 reads it, into alternatives of sequences of {atom, q}; q = {min, max} or null.
  * atom.kind: 'char' (one character: lit when it is a literal, else null; len: its least UTF-16 units; src), 'group'
- * {alts, look, mods, at, src} (look: a lookaround; mods: a modifier group, (?s:...); at: its place in the source), 'edge' (^ $), 'bound' (\b \B) or
- * 'back' (a backreference). Throws BAIL on syntax it does not read (the v flag's classes).
+ * {alts, look, mods, at, src, no, name} (look: a lookaround; mods: a modifier group, (?s:...); at: its place in the source;
+ * no and name: a capturing group's, else null), 'edge' (^ $), 'bound' (\b \B) or 'back' (a backreference to the group
+ * numbered or named to). Throws BAIL on syntax it does not read (the v flag's classes).
  */
 function parseRegex(source, flags) {
     const u = flags.includes('u');
     const n = source.length;
     let i = 0;
     let groups = null; // \1, \12 and \k<n> are read by the groups there are
+    let capturing = 0;
     const char = (start, lit = null) => ({ kind: 'char', lit, len: lit?.length ?? 1, src: source.slice(start, i) });
     const skipPast = (end) => {
         i = source.indexOf(end, i) + 1;
@@ -302,21 +308,22 @@ function parseRegex(source, flags) {
     const escape = (start) => { // source[start] is the backslash, source[i] what it escapes
         const c = source[i++];
         if (c === undefined) throw BAIL;
-        if (c === 'b' || c === 'B') return { kind: 'bound' };
+        if (c === 'b' || c === 'B') return { kind: 'bound', src: '\\' + c };
         if ('dDwWsS'.includes(c)) return char(start);
         if (c >= '0' && c <= '9') {
             const digits = /^\d+/.exec(source.slice(i - 1, i + 9))[0];
             if (c !== '0' && (u || Number(digits) <= (groups ??= countGroups(source)).count)) {
                 i += digits.length - 1;
-                return { kind: 'back' };
+                return { kind: 'back', to: Number(digits), at: start };
             }
             if (c >= '8') return char(start, c);
             i += /^(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/.exec(digits)[0].length - 1; // an octal escape (\12 is a newline)
             return char(start);
         }
-        if (c === 'k' && (u || (groups ??= countGroups(source)).named)) {
+        if (c === 'k' && (u || (groups ??= countGroups(source)).names.size)) {
+            const open = i;
             skipPast('>');
-            return { kind: 'back' };
+            return { kind: 'back', to: source.slice(open + 1, i - 1), at: start };
         }
         if (u && 'pPu'.includes(c) && source[i] === '{') { // \p{..} \u{..}
             const open = i;
@@ -344,6 +351,8 @@ function parseRegex(source, flags) {
     const group = (start) => {
         let look = false;
         let mods = false;
+        let no = null;
+        let name = null;
         if (source[i] === '?') {
             i++;
             const m = GROUP_PREFIX.exec(source.slice(i, i + 16));
@@ -352,12 +361,17 @@ function parseRegex(source, flags) {
                 look = !m[0].endsWith(':');
                 mods = !look && m[0] !== ':';
             } else { // (?<name>
+                const open = i;
                 skipPast('>');
+                no = ++capturing;
+                name = source.slice(open + 1, i - 1);
             }
+        } else {
+            no = ++capturing;
         }
         const alts = alternation();
         if (source[i++] !== ')') throw BAIL;
-        return { kind: 'group', alts, look, mods, at: start, src: source.slice(start, i) };
+        return { kind: 'group', alts, look, mods, at: start, src: source.slice(start, i), no, name };
     };
     const atom = () => {
         const start = i;
@@ -615,14 +629,23 @@ function pruneTerms(terms) {
 
 // ---- Catastrophic backtracking ----
 
-// Character-class overlap is approximated on a sample: ASCII plus a few other scripts and an astral character.
+// Character-class overlap is approximated on a sample: ASCII plus a few other scripts and an astral character, and the
+// pattern's own characters (ownChars()): [^\n]* takes a 。 as it takes a full stop.
 const REDOS_SAMPLE = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), '가', '한', '中', 'é', 'ß', 'Σ', '😀', '　', ' '];
 const charSets = new Map(); // atom source + flags -> the characters of the sample (and the literal itself) it matches
-const charSet = (atom, flags) => cached(charSets, atom.src + '\u0000' + flags, () => {
+let sampleExtra = ''; // ownChars() of the pattern being analyzed (analyse(), analyzeRedos(), attackTexts())
+/** The characters a pattern reads a text as: without the u flag, an emoji is two of them, its halves. */
+const unitsOf = (text, flags) => (flags.includes('u') ? [...text] : text.split(''));
+/** The characters a pattern names that the sample may lack, as they are or as an escape. */
+const ownChars = (source) => [...new Set(source.replace(/\\(?:u\{([\da-f]{1,6})\}|u([\da-f]{4})|x([\da-f]{2}))/gi, (m, ...hex) => {
+    const code = parseInt(hex[0] ?? hex[1] ?? hex[2], 16);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : '';
+}))].filter(c => c > '\x7f').join('');
+const charSet = (atom, flags) => cached(charSets, atom.src + '\u0000' + flags + '\u0000' + sampleExtra, () => {
     const s = new Set(atom.lit === null ? [] : [atom.lit]);
     try {
         const re = new RegExp('^(?:' + atom.src + ')$', flags.replace(/[gyd]/g, ''));
-        for (const c of REDOS_SAMPLE) if (re.test(c)) s.add(c);
+        for (const c of [...REDOS_SAMPLE, ...unitsOf(sampleExtra, flags)]) if (re.test(c)) s.add(c);
     } catch { /* nothing of the sample matches */ }
     return s;
 }, 4000);
@@ -658,52 +681,93 @@ function charsOf(atom, flags) {
     if (atom.kind === 'group' && !atom.look) for (const alt of atom.alts) for (const item of alt) for (const c of charsOf(item.atom, flags)) s.add(c);
     return s;
 }
+const WORD = /\w/;
 /**
  * Whether one of two sequences can begin with the other's text: their characters are compared place by place, up to the
- * first that is optional or repeated. <br> and <hr> differ in the second one.
+ * first that is optional or repeated. <br> and <hr> differ in the second one, <b\b and <br in the third.
  */
 function canShare(a, b, flags) {
     const plain = ({ atom, q }) => !q && atom.kind === 'char';
+    let shared = []; // the characters both can have at the place before
     for (let k = 0; k < a.length && k < b.length; k++) {
-        if (!plain(a[k]) || !plain(b[k])) return overlaps(firstOfSeq(a.slice(k), flags), firstOfSeq(b.slice(k), flags));
-        if (!overlaps(charSet(a[k].atom, flags), charSet(b[k].atom, flags))) return false;
+        if (!plain(a[k]) || !plain(b[k])) {
+            const [x, y] = [a, b].map(seq => {
+                const first = firstOfSeq(seq.slice(k), flags);
+                return k && seq[k].atom.src === '\\b' ? new Set([...first].filter(c => shared.some(p => WORD.test(p) !== WORD.test(c)))) : first;
+            });
+            return overlaps(x, y);
+        }
+        const other = charSet(b[k].atom, flags);
+        shared = [...charSet(a[k].atom, flags)].filter(c => other.has(c));
+        if (!shared.length) return false;
     }
     return a.length > 0 && b.length > 0;
+}
+/** Whether an item can stop a match: it has to match some text, or its condition can be false. */
+const canFail = ({ atom, q }) => q?.min !== 0 || isZeroWidth(atom);
+/** Whether an item can match no text at all. */
+const canBeEmpty = ({ atom, q }) => q?.min === 0 || isZeroWidth(atom) || atom.kind === 'back' || (atom.kind === 'group' && atom.alts.some(alt => alt.every(canBeEmpty)));
+/** The groups a backreference names, as {item, sure}; not sure: a match can go past the group, and the reference is empty then. */
+function groupsNamed(ref, seqs, sure = true, found = []) {
+    for (const items of seqs) {
+        for (const item of items) {
+            const { atom, q } = item;
+            if (atom.kind !== 'group') continue;
+            const around = atom.at < ref.at && ref.at < atom.at + atom.src.length; // a group that holds both: they are matched in the same round
+            const always = around || (sure && q?.min !== 0);
+            if (atom.no !== null && (atom.no === ref.to || atom.name === ref.to)) found.push({ item, sure: always && !around && atom.at < ref.at });
+            groupsNamed(ref, atom.alts, always && atom.alts.length === 1, found);
+        }
+    }
+    return found;
 }
 
 const NO_REDOS = { severity: null, kind: null, snippet: null };
 const REDOS_ALTS = 200; // branches of one alternation compared with each other
 const REDOS_STEPS = 50000; // items looked at in repeated groups, for one pattern
+const REDOS_ROUNDS = 4; // a group repeated up to this often or more is a loop: (?:.*\n?){1,5} tries billions of ways too
+const REDOS_ROUNDS_NEEDED = 16; // a loop that needs this many rounds can run out of text, and then tries every way itself
 /**
- * Static ReDoS analysis: an unbounded group is exponential when a run of characters inside it can end in one round or
- * go on in the next, (x+)+ and (\s*\n)+ but not (x+,)+, or when its branches can start with the same text, (a|ab)+ but
- * not (<br>|<hr>)+. Adjacent unbounded atoms that can match the same characters, \s*\s*, are polynomial (exponential
- * inside an unbounded group). Overlap is sampled: a verdict on the pattern's shape, not a proof. kind 'dotalt' marks the
- * linear but slow (.|\n)* (a suggestion, no severity).
+ * Static ReDoS analysis: a repeated group is exponential when a run of characters inside it can end in one round or go
+ * on in the next, (x+)+! and (\s*\n)+! but not (x+,)+!, or when its branches can start with the same text, (a|ab)+! but
+ * not (<br>|<hr>)+! (or those of a choice inside its round, read with what follows them). Adjacent unbounded atoms that
+ * can match the same characters, \s*\s*!, are polynomial (exponential inside a repeated group). Something after them has
+ * to be able to fail: (x+)+ at a pattern's end takes the first way and never tries another. Overlap is sampled: a verdict
+ * on the pattern's shape, not a proof. kind 'dotalt' marks the linear but slow (.|\n)* (a suggestion, no severity).
  * @param {string} source
  * @param {string} flags
  * @param {object[][] | null} [parsed] tryParse() of them
- * @returns {{severity: 'exp' | 'poly' | null, kind: 'nested' | 'alternation' | 'adjacent' | 'dotalt' | null, snippet: string | null}}
+ * @returns {{severity: 'exp' | 'poly' | null, kind: 'nested' | 'alternation' | 'adjacent' | 'dotalt' | null, snippet: string | null, unsure?: boolean}} unsure: too large to look at in full
  */
 export function analyzeRedos(source, flags, parsed = tryParse(source, flags)) {
     if (!parsed) return NO_REDOS;
+    sampleExtra = ownChars(source);
     let found = null;
     let steps = REDOS_STEPS;
     const report = (severity, kind, snippet) => {
         if (!found || (severity === 'exp' && found.severity !== 'exp')) found = { severity, kind, snippet };
     };
-    const quantText = (q) => (q.max === Infinity && q.min <= 1 ? (q.min ? '+' : '*') : `{${q.min},}`);
+    const quantText = (q) => (!q ? '' : q.max === Infinity ? (q.min > 1 ? `{${q.min},}` : q.min ? '+' : '*') : q.min === 0 && q.max === 1 ? '?' : `{${q.min === q.max ? q.min : `${q.min},${q.max}`}}`);
+    const isLoop = (q) => q?.max >= REDOS_ROUNDS;
+    const varies = (q) => !!q && q.max > q.min;
     const branches = (atom) => (atom.kind === 'group' ? atom.alts.slice(0, REDOS_ALTS) : [[{ atom, q: null }]]);
     /**
-     * What a run of own characters finds past its end: 'meets' another unbounded run of them, 'apart' a character that
+     * What a run of own characters finds past its end: 'meets' another run of them of no fixed length, 'apart' a character that
      * has to be there and is none of them, else 'shares' (some of what follows can be its own) or 'nothing'.
      */
     const follow = (own, items) => {
         let shares = false;
         for (const { atom, q } of items) {
-            if (--steps < 0) return 'apart'; // too much to look at: no verdict
-            if (isZeroWidth(atom) || atom.kind === 'back') continue;
-            if (unbounded(q) && overlaps(own, firstOfAtom(atom, flags))) return 'meets';
+            if (--steps < 0) return 'apart'; // too much to look at: no verdict (unsure)
+            if (isZeroWidth(atom)) continue;
+            if (atom.kind === 'back') { // some earlier text again: it ends the run where there always is one, and none of it is the run's own
+                const named = groupsNamed(atom, parsed);
+                const shared = !named.length || named.some(({ item }) => overlaps(own, charsOf(item.atom, flags)));
+                if (!shared && q?.min !== 0 && named.every(({ item, sure }) => sure && !canBeEmpty(item))) return 'apart';
+                shares ||= shared;
+                continue;
+            }
+            if (varies(q) && overlaps(own, firstOfAtom(atom, flags))) return 'meets';
             const ways = atom.kind === 'group' ? atom.alts.map(alt => follow(own, alt)) : [overlaps(own, charSet(atom, flags)) ? 'shares' : 'apart'];
             if (ways.includes('meets')) return 'meets';
             if (q?.min !== 0 && ways.every(way => way === 'apart')) return 'apart';
@@ -711,14 +775,18 @@ export function analyzeRedos(source, flags, parsed = tryParse(source, flags)) {
         }
         return shares ? 'shares' : 'nothing';
     };
-    // loop: the innermost unbounded group around the sequences, null outside one; rest: what follows them in its round
-    const walk = (seqs, rest, loop) => {
+    // loop: the innermost repeated group around the sequences, null outside one; rest: what follows them in its round;
+    // fails: whether something after them can fail, which sends the engine back to try other ways
+    const walk = (seqs, rest, loop, fails) => {
         for (const items of seqs) {
+            const last = items.findLastIndex(canFail);
             items.forEach(({ atom, q }, k) => {
+                if (atom.kind === 'group' && atom.look) walk(atom.alts, [], null, false); // matched apart from what is around it
                 if (isZeroWidth(atom) || atom.kind === 'back') return;
-                const rep = unbounded(q);
-                const after = loop ? [...items.slice(k + 1), ...rest] : [];
-                if (rep && loop) {
+                const loops = atom.kind === 'group' && isLoop(q);
+                const failsAfter = fails || last > k;
+                const after = loop && (q || atom.kind === 'group') ? [...items.slice(k + 1), ...rest] : [];
+                if (loop?.fails && varies(q) && (atom.kind === 'char' || q.max > 1)) {
                     const own = charsOf(atom, flags);
                     const way = follow(own, after);
                     if (way === 'meets' || (way !== 'apart' && loop.atom.alts.some(alt => ['meets', 'shares'].includes(follow(own, alt))))) {
@@ -727,20 +795,147 @@ export function analyzeRedos(source, flags, parsed = tryParse(source, flags)) {
                 }
                 if (atom.kind === 'group') {
                     const alts = branches(atom);
-                    if (rep && alts.some((a, x) => alts.slice(x + 1).some(b => canShare(a, b, flags)))) report('exp', 'alternation', atom.src + quantText(q));
-                    else if (rep && !found && alts.length > 1 && alts.every(a => a.length === 1 && a[0].atom.kind === 'char' && !a[0].q)) found = { severity: null, kind: 'dotalt', snippet: atom.src + quantText(q) };
-                    walk(atom.alts, rep ? [] : after, rep ? { atom, q } : loop);
+                    const inner = loops ? { atom, q, fails: failsAfter || q.min >= REDOS_ROUNDS_NEEDED } : loop;
+                    // a choice inside a loop's round is read with what follows it there
+                    if (inner?.fails && alts.some((a, x) => alts.slice(x + 1).some(b => (loops ? canShare(a, b, flags) : canShare([...a, ...after], [...b, ...after], flags))))) report('exp', 'alternation', inner.atom.src + quantText(inner.q));
+                    else if (unbounded(q) && !found && alts.length > 1 && alts.every(a => a.length === 1 && a[0].atom.kind === 'char' && !a[0].q)) found = { severity: null, kind: 'dotalt', snippet: atom.src + quantText(q) };
+                    // (…){2,}: the text can run out before the last round it needs
+                    walk(atom.alts, loops ? [] : after, inner, (loops ? inner.fails : failsAfter) || (q?.min > 1 && atom.alts.some(alt => alt.some(canFail))));
                 }
-                const next = items[k + 1];
-                if (rep && next && unbounded(next.q) && !isZeroWidth(next.atom) && next.atom.kind !== 'back'
-                    && branches(atom).some(a => branches(next.atom).some(b => canShare(a, b, flags)))) {
-                    report(loop ? 'exp' : 'poly', 'adjacent', atom.src + quantText(q) + next.atom.src + quantText(next.q));
+                if (!unbounded(q)) return;
+                let between = ''; // what can be missing between the two: \s*,?\s* is \s*\s* where there is no comma
+                for (let j = k + 1; j < items.length; j++) {
+                    const next = items[j];
+                    if (isZeroWidth(next.atom) || next.atom.kind === 'back') break;
+                    const text = next.atom.src + quantText(next.q);
+                    if (unbounded(next.q) && (fails || last > j) && branches(atom).some(a => branches(next.atom).some(b => canShare(a, b, flags)))) {
+                        report(loop && (loop.fails || loop.q.min >= REDOS_ROUNDS) ? 'exp' : 'poly', 'adjacent', atom.src + quantText(q) + between + text);
+                        break;
+                    }
+                    if (next.q?.min !== 0) break;
+                    between += text;
                 }
             });
         }
     };
-    walk(parsed, [], null);
-    return found ?? NO_REDOS;
+    walk(parsed, [], null, false);
+    return steps < 0 && !found?.severity ? { ...NO_REDOS, ...found, unsure: true } : found ?? NO_REDOS;
+}
+
+/** Whether a run of own characters ends in one place only: what has to come next, \s*(\d+), is none of them. */
+function endsOnce(own, items, flags) {
+    for (const { atom, q } of items) {
+        if (isZeroWidth(atom)) continue;
+        if (atom.kind === 'back') return false;
+        if (!(atom.kind === 'char' ? !overlaps(own, charSet(atom, flags)) : atom.alts.every(alt => endsOnce(own, alt, flags)))) return false;
+        if (q?.min !== 0) return true;
+    }
+    return false;
+}
+/**
+ * In how many ways a search can go through a pattern from one place in a text of max characters, at most: a repeat's
+ * lengths times those of the other repeats, and every round of a repeated group again. A repeat has one length where
+ * nothing after it can fail and where endsOnce() says so, but not inside a group after another repeat: it can run over
+ * its text again for each of that one's lengths, \n[^<]*(?:\s*<br>)?<. It does not where that repeat cannot pass what a
+ * match begins with (\[IMG:\s*([^\]]+)\]: other text from each place), or this one a character between (src="([^"]*)").
+ * rest: what follows the sequences; loops: they are in a repeated group or a lookaround, whose end rest does not tell;
+ * start: the characters a match begins with; open: after such a repeat, the sets of the characters between it and here.
+ */
+function waysThrough(seqs, flags, max, rest = [], loops = false, start = null, open = null) {
+    const ways = seqs.map((items) => {
+        const first = start ?? firstOfSeq(items, flags);
+        let between = open;
+        return items.reduce((n, { atom, q }, k) => {
+            const least = q?.min ?? 1;
+            const most = q?.max ?? 1;
+            const after = most > least || atom.kind === 'group' ? [...items.slice(k + 1), ...rest] : [];
+            const apart = loops || most > 1 || !!atom.look;
+            const own = charsOf(atom, flags);
+            const inner = atom.kind === 'group' ? waysThrough(atom.alts, flags, max, most > 1 || atom.look ? [] : after, apart, first, between) : 1;
+            const again = open?.every(set => overlaps(set, own));
+            const once = most === least || (!loops && !after.some(canFail)) || (!again && atom.kind === 'char' && endsOnce(own, after, flags));
+            const lengths = inner > 1 ? inner ** most + (least ? 0 : 1)
+                : loops && seqs.length > 1 && atom.kind === 'back' ? max // whether another branch matches what it repeats is not known
+                    : once ? 1 : Math.min(most, max) - Math.min(least, max) + 1;
+            if (lengths > PROBE_WAYS && overlaps(first, own)) between = [];
+            else if (between && least && atom.kind === 'char') between = [...between, own];
+            return n * lengths;
+        }, 1);
+    });
+    if (loops && seqs.some((a, k) => k < REDOS_ALTS && seqs.slice(k + 1, REDOS_ALTS).some(b => canShare(a, b, flags)))) return ways.reduce((a, b) => a + b);
+    return Math.max(...ways);
+}
+
+// ---- Texts that make a pattern backtrack (the stress test's) ----
+
+const ATTACK_PUMPS = 4; // characters tried in one repeat
+const ATTACKS = 60; // texts for one pattern
+const READABLE = ['a', '1', ' ', '\n', '!', '-']; // told apart by the pattern no better than others, these are taken
+
+/** A short text an item can match (lookarounds and backreferences count as empty: a guess, not a proof). */
+function sampleOf({ atom, q }, flags, least = 0) {
+    let text = '';
+    if (atom.kind === 'char') {
+        const set = charSet(atom, flags);
+        text = atom.lit ?? READABLE.find(c => set.has(c)) ?? [...set][0] ?? '';
+    } else if (atom.kind === 'group' && !atom.look) {
+        text = (atom.alts.find(alt => alt.length) ?? []).map(item => sampleOf(item, flags, least)).join('');
+    }
+    return text.repeat(Math.min(Math.max(q?.min ?? 1, least), 100));
+}
+
+/**
+ * Texts on which a pattern's repeats have the most ways to share one run, as {before, pump, after}: before leads up to a
+ * repeat of REDOS_ROUNDS or more, pump is what it repeats, and after is a character that lets the match fail there. A character more
+ * parts of the pattern can match gives more ways, so those come first; what stands between two repeats, and a repeated
+ * group's branches, are pumps too.
+ * @param {string} source
+ * @param {string} flags
+ * @returns {{before: string, pump: string, after: string}[]}
+ */
+export function attackTexts(source, flags) {
+    const parsed = tryParse(source, flags);
+    if (!parsed) return [];
+    sampleExtra = ownChars(source);
+    const isLoop = (q) => q?.max >= REDOS_ROUNDS;
+    const sets = [];
+    const collect = (seqs) => {
+        for (const { atom } of seqs.flat()) {
+            if (atom.kind === 'char') sets.push(charSet(atom, flags));
+            else if (atom.kind === 'group') collect(atom.alts);
+        }
+    };
+    collect(parsed);
+    // characters the same parts of the pattern match are the same to it: one of each kind, by how many parts match it
+    const kinds = new Map();
+    for (const c of new Set([...READABLE, ...REDOS_SAMPLE, ...unitsOf(sampleExtra, flags), ...sets.flatMap(set => (set.size < 9 ? [...set] : []))])) {
+        const parts = sets.map(set => (set.has(c) ? 1 : 0));
+        const key = parts.join('');
+        if (!kinds.has(key)) kinds.set(key, { c, parts: parts.reduce((a, b) => a + b, 0) });
+    }
+    const chars = [...kinds.values()].sort((a, b) => b.parts - a.parts);
+    const found = new Map();
+    const walk = (items, lead) => {
+        let before = lead;
+        items.forEach((item, k) => {
+            const { atom, q } = item;
+            if (atom.kind === 'group' && !atom.look) for (const alt of atom.alts) walk(alt, before);
+            if (isLoop(q)) {
+                const own = charsOf(atom, flags);
+                const pumps = chars.filter(({ c }) => own.has(c)).slice(0, ATTACK_PUMPS).map(({ c }) => c);
+                if (atom.kind === 'group') pumps.push(...atom.alts.slice(0, ATTACK_PUMPS).map(alt => alt.map(i => sampleOf(i, flags, 1)).join('')));
+                const next = items.findIndex((i, n) => n > k && isLoop(i.q));
+                if (next > 0) pumps.push(items.slice(k + 1, next).map(i => sampleOf(i, flags)).join(''));
+                const after = chars.findLast(({ c }) => !own.has(c))?.c ?? '';
+                for (const pump of pumps) {
+                    if (pump && unitsOf(pump, flags).every(c => own.has(c))) found.set([before, pump, after].join('\u0000'), { before, pump, after });
+                }
+            }
+            before += sampleOf(item, flags);
+        });
+    };
+    for (const alt of parsed) walk(alt, '');
+    return [...found.values()].slice(0, ATTACKS);
 }
 /**
  * Whether no match can contain or depend on a newline, so running the pattern on the text after a line break gives
@@ -893,7 +1088,23 @@ const keyOf = (re) => re.source + '\u0000' + re.flags;
 // again (side-effect free), any other is matched as a shape where each macro is any text (its macros run once a run,
 // in SillyTavern).
 const MACRO_SPLIT = /{{[^{}]*}}|<(?:user|bot|char(?:ifnotgroup)?|group)>/gi;
-const shapeOf = (raw) => new RegExp('^' + raw.split(MACRO_SPLIT).map(escapeRe).join('[\\s\\S]*?') + '$');
+// A macro inside another one, or a block ({{if ...}}...{{/if}}): what stands between its parts can go with it.
+const MACRO_BLOCK = /{{(?:(?!}})[\s\S])*{{|{{\s*(?:[#/]|(?:if|else|trim)\b)/i;
+const shapeOf = (find) => {
+    const [, raw, flags] = /^([\s\S]*\/)([a-z]+)$/.exec(find) ?? [null, find, '']; // /x/ig compiles to the same as /x/gi
+    const end = raw.lastIndexOf('}}') + 2;
+    const texts = MACRO_BLOCK.test(raw) ? [raw.slice(0, raw.search(MACRO)), ...raw.slice(end).split(MACRO_SPLIT)] : raw.split(MACRO_SPLIT);
+    // SillyTavern's macro engine takes the backslash off \{ and \}
+    return new RegExp('^' + texts.map(text => escapeRe(text).replace(/\\\\\\([{}])/g, '(?:\\\\)?\\$1')).join('[\\s\\S]*?') + (flags && `[${flags}]{${flags.length}}`) + '$');
+};
+/**
+ * Whether two patterns with a changing macro can come to be the same: the text before the first macro of one starts that
+ * of the other, however the two are written (a/b, /a\/b/).
+ */
+const canEqual = (a, b) => {
+    const [x, y] = [a, b].map(find => find.slice(0, find.search(MACRO)).replace(/^\/|\\/g, '').replace(/\n/g, 'n').replace(/\r/g, 'r'));
+    return x.startsWith(y) || y.startsWith(x);
+};
 function resolveDynamic(regexString, dynamic) {
     const exact = dynamic.filter(d => d.exact);
     if (exact.length) {
@@ -923,7 +1134,8 @@ const incOff = new Set(); // pattern keys whose incremental run disagreed once: 
  * @returns {{template: string | null, named: boolean, refs: {ref: string, ok: boolean}[]}}
  */
 export function buildTemplate(replaceString, re) {
-    const { count: groupCount, named } = countGroups(re.source);
+    const { count: groupCount, names } = countGroups(re.source);
+    const named = names.size > 0;
     const refs = [];
     let ok = true;
     const template = replaceString.replace(MATCH_MACRO, '$0').replace(/\$(\d+)|\$<([^>]+)>|\$/g, (m, num, name) => {
@@ -936,7 +1148,7 @@ export function buildTemplate(replaceString, re) {
             return fits ? '$' + String(n).padStart(2, '0') : m;
         }
         if (name !== undefined) {
-            refs.push({ ref: m, ok: named, stray: false }); // without named groups '' in SillyTavern too
+            refs.push({ ref: m, ok: names.has(name), stray: false }); // '' in SillyTavern when no group has the name
             return named ? m : '';
         }
         return '$$';
@@ -1047,7 +1259,7 @@ const analysisOf = (re) => cached(analysisCache, keyOf(re), () => {
     } catch (e) {
         if (!(e instanceof RangeError)) throw e;
         // nested deeper than the analysers' stack allows: the pattern runs as it is, without ②, ④'s incremental runs or ⑩
-        return { needle: extractNeedle(re.source, re.flags, null), redos: NO_REDOS, lineLocal: false, eased: null, safe: false, lastStart: null, probe: false };
+        return { needle: extractNeedle(re.source, re.flags, null), redos: NO_REDOS, lineLocal: false, eased: null, safe: false, lastStart: null, calm: false, probe: false };
     }
 });
 function analyse(re) {
@@ -1058,17 +1270,22 @@ function analyse(re) {
     const easedSource = easeSource(source, flags, parsed);
     let eased = null;
     if (easedSource !== null) try { eased = new RegExp(easedSource, flags); } catch { /* the pattern as it is */ }
-    const safe = !!eased && !!redos.severity && !analyzeRedos(easedSource, flags).severity;
-    return { needle, redos, lineLocal: isLineLocal(re, parsed), eased, safe, lastStart: lastStartOf(source, flags, parsed, needle), probe: probeable(parsed, flags, redos, safe) };
+    const easedParsed = eased && tryParse(easedSource, flags);
+    const safe = !!eased && !!redos.severity && !analyzeRedos(easedSource, flags, easedParsed).severity;
+    // calm: SillyTavern's own search may be made once more on the same text (the order check's look at an earlier script)
+    const form = easedParsed || parsed; // the one it runs in
+    const calm = !!form && !startsOpen(form, flags) && !redos.unsure && (!redos.severity || safe);
+    return { needle, redos, lineLocal: isLineLocal(re, parsed), eased, safe, lastStart: lastStartOf(source, flags, parsed, needle), calm, probe: calm && probeable(form, flags) };
 }
+const PROBE_WAYS = 4; // times a repeat's lengths: one repeat of any length, and an optional item or two
 /**
- * Whether this extension may run a pattern where SillyTavern does not (the lint's search for a second match, the order
- * check's run on an earlier script's input): read by the parser, without a backtracking risk in the form it runs in
- * (⑩'s, where that removes it) and without an unbounded repeat at its start. Anything else can cost far more there than
- * the run SillyTavern makes: /(\w+\s?)+:/ matches at once in SillyTavern and froze the page searching the rest of the
- * text, and a pattern that begins with [\s\S]*? runs over the rest once for every character it fails at.
+ * Whether this extension may run a calm pattern where SillyTavern does not (the lint's search for a second match, the
+ * order check's run on an earlier script's input). Others can cost far more there than the run SillyTavern makes:
+ * /(\w+\s?)+:/ matches at once in SillyTavern and froze the page searching the rest of the text, and a pattern that
+ * begins with [\s\S]*? runs over the rest once for every character it fails at. The marks are read off a pattern's shape
+ * and can miss one, so it also needs few ways through.
  */
-const probeable = (parsed, flags, redos, safe) => !!parsed && !startsOpen(parsed, flags) && (!redos.severity || safe);
+const probeable = (parsed, flags) => waysThrough(parsed, flags, CONFLICT_TEST_MAX) <= PROBE_WAYS * (CONFLICT_TEST_MAX + 1);
 
 /**
  * SillyTavern's script lists as {origin, list, runs}, in the engine's priority order (global, preset, scoped). A
@@ -1127,7 +1344,11 @@ function ensureInfo() {
     const renamed = !!names && (names[0] !== st.name1 || names[1] !== st.name2);
     if (infoCurrent && !renamed) return infoCache;
     const groups = readGroups();
-    if (checkMacros() || renamed || !infoCache || !sameSnapshot(groups, infoCache.snapshot) || dynamicMoved(infoCache.dynamic)) infoCache = buildInfo(groups);
+    if (checkMacros() || renamed || !infoCache || !sameSnapshot(groups, infoCache.snapshot) || dynamicMoved(infoCache.dynamic)) {
+        const t0 = performance.now();
+        infoCache = buildInfo(groups);
+        setupMs += performance.now() - t0;
+    }
     infoCurrent = true;
     queueMicrotask(() => { infoCurrent = false; });
     return infoCache;
@@ -1169,6 +1390,7 @@ function buildInfo(groups) {
     infoBuilds++;
     const { substituteParamsExtended } = ctx();
     const map = new Map();
+    const unset = []; // {shape, markdownOnly} of scripts whose pattern has changing macros and does not compile now
     const dynamic = []; // {raw, substitute, shape, info} of RAW/ESCAPED scripts whose pattern has macros, see resolveDynamic()
     const counts = { total: 0, active: 0, noNeedle: 0, redos: 0, redosExp: 0, invalid: 0, types: {} };
     const invalid = []; // {id, name, type, error} of scripts whose pattern does not compile
@@ -1193,7 +1415,12 @@ function buildInfo(groups) {
             const name = s.scriptName || t`(no name)`;
             const { re, error, pattern, mode, dynamic: isDynamic, volatile: dynamicVolatile } = compileFind(s, substituteParamsExtended);
             if (!re) { // SillyTavern silently does nothing for such a script: listed in the panel
-                invalid.push({ id: s.id, name, type: origin, error });
+                invalid.push({ id: s.id, name, type: origin, error, pattern, changing: dynamicVolatile });
+                if (dynamicVolatile) {
+                    unset.push({ shape: shapeOf(s.findRegex), markdownOnly: !!s.markdownOnly });
+                    versionParts.push(s.findRegex); // the wrappers of those it can come to equal are linked again
+                    if (s.markdownOnly) displayParts.push(s.findRegex); // what was kept before it was added has no run of it
+                }
                 counts.invalid++;
                 continue;
             }
@@ -1211,7 +1438,8 @@ function buildInfo(groups) {
                 if (redos.severity === 'exp') counts.redosExp++;
             }
 
-            const replacement = replaceString.replace(MATCH_MACRO, '$0');
+            // a group reference is filled before the macros are: $<char> holds no <char>
+            const replacement = replaceString.replace(MATCH_MACRO, '$0').replace(NAMED_REF, () => '$1');
             const pure = pureOf(replacement, trims);
             // semiPure: pure once the static macros are taken out (the output depends on the input and their values)
             const strippedTrims = trims.map(trim => String(trim).replace(staticMacro, ''));
@@ -1308,7 +1536,13 @@ function buildInfo(groups) {
             clash(d.info, info);
         }
     }
-    for (const d of loose) for (const e of loose) if (d.info !== e.info && d.shape.test(e.raw)) clash(d.info, e.info);
+    // two changing ones can come to be the same as well
+    for (const d of loose) for (const e of loose) if (d.info !== e.info && d.info.replaceSig !== e.info.replaceSig && canEqual(d.raw, e.raw)) clash(d.info, e.info);
+    // and one that does not compile now (its variable is not set yet) can come to equal any of them
+    for (const u of unset) {
+        for (const [str, key] of written) if (u.shape.test(str) || u.shape.test('/' + map.get(key).source + '/' + map.get(key).flags)) clash(map.get(key), u);
+        for (const d of loose) clash(d.info, u);
+    }
     const version = fnv1a(versionParts.join('\u0003'));
     if (version !== infoCache?.version) { // other scripts or another order: other literals, other conflicts
         clearLitCache();
@@ -1343,18 +1577,20 @@ const SAMPLE_AFTER = 1000; // ① with profilerSampling, a script past this many
 const SAMPLE_EVERY = 8;
 let statsDirty = false; // the stats changed since the last refresh tick, which hands it to the panel and the chips
 let panelDirty = false; // the panel has changes it has not drawn (it was off screen)
-let tripSeq = 0; // ⑧ ids for the Undo controls
+let tripSeq = 0; // ⑧ ⑪ ids for the Undo controls
 
-/** ⑧ Turns a script off for the session and says so, with Undo and Open script in the toast. */
-function trip(stat) {
+/** ⑧ ⑪ Turns a script off (⑧: for the session) and says why, with Undo and Open script in the toast. */
+function trip(stat, why) {
     stat.tripped = true;
     statsDirty = true;
     const control = (cls, text) => ` <span class="${cls} interactable" role="button" tabindex="0" data-trip="${stat.tripId}">${esc(text)}</span>`;
-    toastr.warning(esc(t`"${stat.name}" was turned off for this session: ${stat.slowRuns} runs took over ${cfg.breakerMs} ms.`)
+    toastr.warning(esc(why)
         + control('rpk-undo', t`Undo`) + (stat.ids.length ? control('rpk-open', t`Open script`) : ''), 'Regex Perf Kit', { timeOut: 0, extendedTimeOut: 0, escapeHtml: false, closeButton: true });
 }
 function untrip(stat) {
+    if (stat.froze) freezeWorker?.postMessage({ forget: stat.key });
     stat.tripped = false;
+    stat.froze = null;
     stat.slowRuns = 0;
     statsDirty = true;
 }
@@ -1376,8 +1612,8 @@ const stats = new Map(); // pattern key -> counters, see getStat()
 let statsSince = Date.now();
 let statsResets = 0; // how often the stats were reset, for a measurement under way
 const persistStats = { hits: 0, stores: 0 };
-let bypass = null; // the hooks are showing a stored result: 'html' (⑨) or 'persist' (⑤)
-let bypassOld = false; // that result was stored before the stats began
+let bypass = false; // this pass shows a text ⑤ stored while ⑨ was off: its display scripts are skipped (stored HTML runs none, see serveHtml())
+let bypassOld = false; // that text was stored before the stats began
 let skipStat = null; // the pattern a per-row measurement renders the chat without
 // The previous call: when a call's input is the previous call's output, the two scripts are neighbours in one pass
 // (to spot an earlier script removing what a later one looks for).
@@ -1404,6 +1640,13 @@ let passStatic = null;
 let passStaticTrim = null;
 let staticChName = null; // the author the trim-string values were resolved for
 const staticByFp = new Map(); // fingerprint -> values: alternating authors both stay resolved
+const memberAt = new Map(); // avatar -> its place among SillyTavern's characters, checked on every use
+/** The current name of a group member, without going through every character for each message. */
+function memberName(characters, avatar) {
+    let i = memberAt.get(avatar);
+    if (characters?.[i]?.avatar !== avatar) setCapped(memberAt, avatar, i = characters?.findIndex?.(c => c?.avatar === avatar), 1000);
+    return characters?.[i]?.name ?? avatar;
+}
 /** The key for a static-macro script in this pass (level 2: a trim string holds one), resolved on first use. */
 function staticKeyFor(level, context) {
     if (passStatic === null) setPassStatic(passChName, context);
@@ -1418,7 +1661,7 @@ function staticValuesOf(chName, context) {
     const { name1, name2, groupId, groups, characters, substituteParams } = context;
     const group = groupId ? groups?.find?.(g => g.id === groupId) : null;
     // {{group}} resolves to the members' names, so a renamed member changes the values
-    const memberNames = group?.members?.map(avatar => characters?.find?.(c => c?.avatar === avatar)?.name ?? avatar).join();
+    const memberNames = group?.members?.map(avatar => memberName(characters, avatar)).join();
     const fp = [name1, name2, chName, groupId, group?.members?.join(), memberNames, group?.disabled_members?.join(), powerUserSettings?.persona_description, powerUserSettings?.collapse_newlines, macroEngine].join('\u0000');
     let vals = staticByFp.get(fp);
     if (!vals) {
@@ -1457,12 +1700,14 @@ function staticFastFor(meta) {
         const { substituteParams } = ctx();
         const value = (m) => String(substituteParams(m) ?? '');
         const trimValue = (m) => String(substituteParams(m, { name2Override: staticChName }) ?? '');
-        if (fs.trims.length && fs.replaceString.match(staticMacro)?.some(m => value(m).includes('$'))) {
+        const macros = new RegExp(NAMED_REF.source + '|' + staticMacro.source, 'gi'); // $<char> is a group reference
+        const fill = (text, by) => text.replace(macros, m => (m.startsWith('$') ? m : by(m)));
+        if (fs.trims.length && fs.replaceString.replace(NAMED_REF, '').match(staticMacro)?.some(m => value(m).includes('$'))) {
             f = null; // with trim strings the groups are filled in after the values: a $ there would be read as a reference
         } else {
             // a $ in a value is text, not a group reference
-            const template = fs.template.replace(staticMacro, m => value(m).replace(/\$/g, '$$$$'));
-            const replacement = fs.replaceString.replace(staticMacro, value);
+            const template = fill(fs.template, m => value(m).replace(/\$/g, '$$$$'));
+            const replacement = fill(fs.replaceString, value);
             const trims = fs.trims.map(trim => String(trim).replace(staticMacro, trimValue));
             f = fastOf(fs.key + '\u0001' + key, template, replacement, trims, fs.named);
             f.staticKey = key;
@@ -1515,16 +1760,17 @@ function getStat(key, re) {
             seen: 0, // every executed run, sampled or not
             seenMatched: 0, // runs known to have matched (changed the text, or seen matching), sampled or not, and ③'s reuses of them
             unseen: 0, // runs skipped for a result stored before the stats began: whether the script matched there is not known
-            spike: null, // {ms, len, head, messageId, chat}: the newest run over SPIKE_MS (chat: ⑤'s key of the open one)
+            spike: null, // {ms, len, head, messageId, chat, of}: the newest run over SPIKE_MS (chat: ⑤'s key of the open one, of: messageMark())
             spikes: [], // the SPIKE_KEEP newest such runs, newest first
             moreMatches: 0, // runs without g that would have matched again (lint "missing g")
             gProbes: 0, // runs searched for a second match (lint "missing g"), at most G_PROBES
-            needle: null, redos: NO_REDOS, // set with the wrapper's meta
+            needle: null, redos: NO_REDOS, calm: false, // set with the wrapper's meta (calm: see analyse())
             probe: false, // the pattern may run where SillyTavern does not run it, see probeable() (set with the wrapper's meta)
             fused: 0, // ⑦ inputs skipped
             broken: 0, // ⑧ runs skipped since the breaker tripped
             slowRuns: 0, // ⑧ runs over breakerMs
             tripped: false,
+            froze: null, // ⑪ {len, messageId, told}: the run that froze the page, the script is off for it
             tripId: ++tripSeq,
             ids: [], // scripts with this pattern
             replaceSig: undefined, // to notice an edit of this script (⑧)
@@ -1546,6 +1792,7 @@ const G_PROBES = 16; // matched runs of a script searched for a second match: th
 // of its own): 0 this extension's code before the replace, 1 SillyTavern's replacer can be running, 2 the output exists.
 let replacePhase = 0;
 let replaceOut = null;
+let runWatched = false; // ⑪'s worker was told of the current run
 
 class PerfRegExp extends RegExp {
     constructor(source, flags) {
@@ -1563,7 +1810,9 @@ class PerfRegExp extends RegExp {
         if (inert) return this.plain(str, replacer);
         const outerPhase = replacePhase;
         const outerOut = replaceOut;
+        const outerWatched = runWatched;
         replacePhase = 0;
+        runWatched = false;
         try {
             return this.run(meta, str, replacer);
         } catch (e) {
@@ -1572,6 +1821,8 @@ class PerfRegExp extends RegExp {
             if (displayPass) passVolatile = true; // ⑨ and ⑤ keep nothing of this pass
             return replacePhase === 2 ? replaceOut : this.plain(str, replacer); // nothing of SillyTavern's ran yet
         } finally {
+            if (runWatched) freezeWorker?.postMessage({}); // it came back
+            runWatched = outerWatched;
             replacePhase = outerPhase;
             replaceOut = outerOut;
         }
@@ -1591,15 +1842,15 @@ class PerfRegExp extends RegExp {
         const { stat, markdownOnly, test, memoPrefix, memoStatic } = meta;
 
         if (stat === skipStat) return str;
-        if (bypass && displayPass) { // a stored ⑤/⑨ result is being shown
+        if (bypass && displayPass) {
             stat.bypass++;
-            if (bypass === 'html') stat.htmlBypass++;
             if (bypassOld) stat.unseen++;
             statsDirty = true;
             return str;
         }
-        if (stat.tripped && cfg.breaker) { // ⑧ (off, as in a measurement's features-off pass: nothing is skipped)
+        if (stat.tripped && (cfg.breaker || stat.froze)) { // ⑧ (off, as in a measurement's features-off pass: nothing is skipped), ⑪
             stat.broken++;
+            if (stat.froze) tellFrozen(stat);
             passVolatile = true; // a pass with a skipped script is not the message's result
             return unchanged(stat, str);
         }
@@ -1620,7 +1871,7 @@ class PerfRegExp extends RegExp {
         const incremental = streamApply && cfg.streamingIncremental && meta.lineLocal && !hasMacro(str);
         // displayed messages re-render: their literal answers are kept (a stream's prefixes do not come back, here and in ③)
         const keep = (markdownOnly || displayPass) && !streamApply;
-        const prep = generating && !displayPass ? genPrep : null;
+        const prep = generating && !displayPass && !liveStream() ? genPrep : null; // not a streamed reply's updates: they are cleaned up as they grow
         if (cfg.prefilter && test && !test(str, keep)) {
             stat.skipped++;
             if (prep) prep.avoided++;
@@ -1663,12 +1914,18 @@ class PerfRegExp extends RegExp {
         native.lastIndex = 0;
         // ① sampling: 1 run in SAMPLE_EVERY past SAMPLE_AFTER runs, 1 in LIGHT_EVERY when adaptive; each timed run
         // counts for all of them. The runs timed follow the golden ratio, not every nth run: a script that alternates
-        // between two kinds of input (a reply's reasoning and its body) gets both timed.
+        // between two kinds of input (a reply's reasoning and its body) gets both timed. Adaptive: display runs only, as its
+        // 2% is of the display renders, and past a script's first LIGHT_EVERY runs, or a new one would show no run at all.
         stat.seen++;
-        const every = cfg.adaptive && adaptiveLight ? LIGHT_EVERY : cfg.profilerSampling && stat.seen > SAMPLE_AFTER ? SAMPLE_EVERY : 0;
+        const every = cfg.adaptive && adaptiveLight && displayPass && stat.seen > LIGHT_EVERY ? LIGHT_EVERY : cfg.profilerSampling && stat.seen > SAMPLE_AFTER ? SAMPLE_EVERY : 0;
         const profile = cfg.profiler && (!every || (stat.seen * GOLDEN) % 1 < 1 / every);
         const weight = every || 1;
         const timeRepl = profile && cfg.timeReplacer;
+        // ⑪ a run that may never come back is told to the worker before it starts
+        if (freezeWorker && ((stat.redos.severity && !(eased && stat.safe)) || stat.maxMs > SPIKE_MS)) {
+            runWatched = true;
+            freezeWorker.postMessage({ run: { key: stat.key, src: stat.src, name: stat.name, ids: stat.ids, len: incIn.length, messageId: passMessageId } });
+        }
         const t0 = profile || cfg.breaker ? performance.now() : 0; // ⑩'s search below is part of the run
         const lastStart = boost && meta.lastStart && incIn.length > BOOST_TAIL ? meta.lastStart(incIn) : Infinity;
         const early = incIn.length - lastStart > BOOST_TAIL;
@@ -1756,7 +2013,9 @@ class PerfRegExp extends RegExp {
         replaceOut = out;
         if (incremental) meta.inc.set(streamKey, { in: str, out });
         const dt = t0 ? performance.now() - t0 - checkMs : 0;
-        if (cfg.breaker && !measurePass && dt > cfg.breakerMs && ++stat.slowRuns >= cfg.breakerCount) trip(stat); // ⑧
+        if (cfg.breaker && !measurePass && dt > cfg.breakerMs && ++stat.slowRuns >= cfg.breakerCount) { // ⑧
+            trip(stat, t`"${stat.name}" was turned off for this session: ${stat.slowRuns} runs took over ${cfg.breakerMs} ms.`);
+        }
         if (profile) {
             if (t0 - lastCall > BURST_GAP_MS) burstStart = t0;
             lastCall = t0 + dt;
@@ -1773,7 +2032,7 @@ class PerfRegExp extends RegExp {
                 prep.byStat.set(stat, (prep.byStat.get(stat) ?? 0) + dt * weight);
             }
             if (dt > SPIKE_MS) {
-                stat.spike = { ms: dt, len: incIn.length, head: incIn.slice(0, SPIKE_HEAD), messageId: passMessageId, chat: persistChatKeyNow() };
+                stat.spike = { ms: dt, len: incIn.length, head: incIn.slice(0, SPIKE_HEAD), messageId: passMessageId, chat: persistChatKeyNow(), of: messageMark(st.chat?.[passMessageId]) };
                 stat.spikes.unshift(stat.spike);
                 if (stat.spikes.length > SPIKE_KEEP) stat.spikes.length = SPIKE_KEEP;
             }
@@ -1823,6 +2082,7 @@ class PerfRegExp extends RegExp {
 /** Records a call's input and output for the order-conflict check (see prevStat) and returns the output. */
 function done(stat, str, out) {
     statsDirty = true;
+    if (out === str && prevOut === str) return out; // the script that made this text stays the one to name
     prevStat = stat;
     prevIn = str;
     prevOut = out;
@@ -1844,15 +2104,16 @@ function noteConflict(earlier, later, input, keep) {
     if (!had) return;
     // SillyTavern never runs the later pattern on this input: only short inputs and patterns cheap to search there
     // (probeable()) are run to confirm the match
-    const confirmed = input.length <= CONFLICT_TEST_MAX && earlier.probe && later.probe;
+    const confirmed = input.length <= CONFLICT_TEST_MAX && earlier.calm && later.probe;
     if (confirmed) {
         later.native.lastIndex = 0;
         const m = later.native.exec(input);
         later.native.lastIndex = 0;
         if (!m) return;
-        const { source, flags } = earlier.native;
-        for (const e of input.matchAll(new RegExp(source, flags.replace('g', '') + 'g'))) {
-            if (e.index <= m.index && e.index + e[0].length >= m.index + m[0].length) return;
+        const again = new RegExp(earlier.native.source, earlier.native.flags); // the search SillyTavern just made on this text
+        for (const e of again.global ? input.matchAll(again) : [again.exec(input)]) {
+            if (!e || e.index > m.index) break;
+            if (e.index + e[0].length >= m.index + m[0].length) return;
         }
     }
     const key = earlier.src + '\0' + later.src;
@@ -1863,6 +2124,93 @@ function noteConflict(earlier, later, input, keep) {
     }
     c.count++;
     c.confirmed ||= confirmed;
+}
+
+/** A worker whose whole code is fn, called with args: its source text runs there, so it uses nothing from outside itself. */
+const startWorker = (fn, ...args) => new Worker(URL.createObjectURL(new Blob([`(${fn})(${args.map(a => JSON.stringify(a)).join(', ')})`], { type: 'text/javascript' })));
+
+// ---- ⑪ Freeze guard ----
+
+// A pattern that backtracks without end never comes back: ⑧ has no finished run to count, the page stops answering, and
+// it does so again whenever the chat is opened, before the script can be turned off. A worker still runs meanwhile. It is
+// told before and after each run of a script with a backtracking risk (or one that took over SPIKE_MS before), notes a
+// run that is still going after FREEZE_MS in a small database of its own, and takes the note back should the run end. A
+// note found when the page is loaded is a run that never did: its script is off from then on, until Undo. A note is kept
+// by the pattern, so an edited pattern runs again.
+const FREEZE_MS = 3000;
+const FREEZE_DB = 'regex_perf_kit_freeze';
+let freezeWorker = null;
+
+/** The worker's code: told {run} before a run, {} after it, {forget: key} at an Undo. Its notes go to the page at once. */
+function freezeWatcher(name, ms) {
+    const notes = (use) => new Promise((ok) => {
+        const opening = indexedDB.open(name, 1);
+        opening.onupgradeneeded = () => opening.result.createObjectStore('runs');
+        opening.onsuccess = () => {
+            const db = opening.result;
+            const tx = db.transaction('runs', 'readwrite');
+            const req = use(tx.objectStore('runs'));
+            tx.oncomplete = () => {
+                db.close();
+                ok(req.result);
+            };
+        };
+    });
+    const forget = (key) => notes(store => store.delete(key));
+    let timer = 0;
+    let noted = null; // the key of the run under way, once it is noted
+    globalThis.onmessage = ({ data }) => {
+        if (data.forget) {
+            forget(data.forget);
+            return;
+        }
+        clearTimeout(timer);
+        if (noted !== null) forget(noted);
+        noted = null;
+        const { run } = data;
+        if (run) {
+            timer = setTimeout(() => {
+                noted = run.key;
+                notes(store => store.put(run, run.key));
+            }, ms);
+        }
+    };
+    notes(store => store.getAll()).then(runs => runs.forEach(run => globalThis.postMessage(run)));
+}
+
+/** Starts or stops the worker, as the setting says. Without workers or IndexedDB nothing is watched. */
+function watchFreezes() {
+    if (!settings.freezeGuard) {
+        endFreezeGuard();
+    } else if (!freezeWorker && typeof Worker === 'function') {
+        try {
+            freezeWorker = startWorker(freezeWatcher, FREEZE_DB, FREEZE_MS);
+            freezeWorker.onmessage = ({ data }) => keepFrozenOff(data);
+        } catch (e) { console.warn('[RegexPerf] ⑪ could not start its worker', e); }
+    }
+}
+/** Stops the worker and drops its notes. */
+function endFreezeGuard() {
+    freezeWorker?.terminate();
+    freezeWorker = null;
+    try { indexedDB.deleteDatabase(FREEZE_DB); } catch { /* no IndexedDB, no notes */ }
+}
+
+/** A noted run: its script is off, whether its chat is open yet or not. The toast comes when it is skipped (tellFrozen()). */
+function keepFrozenOff(run) {
+    if (!settings.freezeGuard) return;
+    const stat = getStat(run.key, { source: '', flags: '' });
+    Object.assign(stat, { src: run.src, name: run.name, ids: run.ids, tripped: true, froze: run });
+    for (const id of run.ids) statById.set(id, stat);
+    statsDirty = true;
+}
+/** Says once a page why the script is skipped. */
+function tellFrozen(stat) {
+    const { len, messageId, told } = stat.froze;
+    if (told) return;
+    stat.froze.told = true;
+    const where = messageId === null ? '' : ' ' + t`(message #${messageId})`;
+    trip(stat, t`"${stat.name}" froze the page: it had not finished on ${len} characters${where} after ${FREEZE_MS / 1000} s. It is off until you turn it back on or edit its pattern.`);
 }
 
 // ---- Patch RegexProvider.instance ----
@@ -1892,7 +2240,14 @@ function patchProvider() {
 
     inst.get = patchedGet = function (regexString) {
         const base = origGet(regexString);
-        if (!base) return null;
+        if (!base) { // SillyTavern skips the script. With a macro in its pattern that changes, it may not the next time
+            if (displayPass && !inert) {
+                const { invalid, dynamic } = ensureInfo();
+                const stays = invalid.some(i => !i.changing && i.pattern === regexString); // broken as it is written
+                if (!stays && (invalid.some(i => i.changing) || dynamic.some(d => !d.exact))) passVolatile = true;
+            }
+            return null;
+        }
         if (inert || (!displayPass && editorOpen())) return base;
         try {
             return wrapperFor(regexString, base);
@@ -1920,6 +2275,7 @@ function wrapperFor(regexString, base) {
     }
     // re-linked whenever the script info changes, so an edit takes effect without RegexProvider.clear()
     if (w._version !== version) {
+        const t0 = performance.now();
         const key = keyOf(base);
         let info = map.get(key);
         // a dynamic pattern compiled with other macro values than its script info: the literal prefilter is this
@@ -1932,10 +2288,10 @@ function wrapperFor(regexString, base) {
         stat.ids = info?.ids ?? [];
         for (const id of stat.ids) statById.set(id, stat);
         const { needle, redos } = form ? analysisOf(base) : info;
-        const { eased, safe, lastStart, probe } = analysisOf(base);
-        Object.assign(stat, { needle, redos, safe, probe, native: eased ?? w._native });
+        const { eased, safe, lastStart, calm, probe } = analysisOf(base);
+        Object.assign(stat, { needle, redos, safe, calm, probe, native: eased ?? w._native });
         const replaceSig = info?.replaceSig ?? null;
-        if (stat.tripped && stat.replaceSig !== undefined && stat.replaceSig !== replaceSig) untrip(stat); // ⑧ an edit of this script resets it
+        if (stat.tripped && !stat.froze && stat.replaceSig !== undefined && stat.replaceSig !== replaceSig) untrip(stat); // ⑧ an edit of this script resets it
         stat.replaceSig = replaceSig;
         w._meta = {
             stat,
@@ -1957,6 +2313,7 @@ function wrapperFor(regexString, base) {
             kept: null, // ③ {str, entry}: the last result kept
         };
         w._version = version;
+        setupMs += performance.now() - t0;
     }
     w.lastIndex = 0;
     return w;
@@ -1984,9 +2341,11 @@ const pipe = {
     regexMs: 0, // → AFTER_REGEX: the regex scripts
     markdownMs: 0, // → AFTER_MARKDOWN: markdown fix-ups, quotes and showdown
     sanitizeMs: 0, // DOMPurify.sanitize()
+    setupMs: 0, // of hookMs and regexMs: reading and analysing the scripts, once after each change to them
     htmlHits: 0, // passes served with stored HTML, from ⑨'s memory or ⑤'s database
     savedHits: 0, // those of them served from ⑤
-    htmlHitMs: 0, // what those passes still cost (placeholder markdown + sanitize)
+    htmlHitMs: 0, // what those passes still cost (placeholder markdown, and sanitizing where it is not kept)
+    htmlSavedMs: 0, // what they did not: the time each stored HTML took to make, less that
     htmlStores: 0,
     paraPasses: 0, // ④ paragraph cache: streaming renders split at a paragraph boundary
     paraHits: 0, // of those, renders that reused the finished paragraphs' HTML
@@ -2001,7 +2360,11 @@ let passT0 = null; // at our BEFORE_REGEX hook (null outside a timed pass)
 let passTk = null; // at the end of it
 let passT1 = null; // at our AFTER_REGEX hook
 let passT2 = null; // at our AFTER_MARKDOWN hook
+const SETUP_MS = 1;
+let setupMs = 0; // this pass's share of reading the scripts and analysing their patterns: no later render does it again
 let passHit = null; // where the pass's stored HTML came from ('html' ⑨, 'persist' ⑤), null without one
+let passFullMs = 0; // how long the render that made it took
+let passKept = null; // {id, key} of the HTML a full pass stored: its time is noted there when the pass ends
 const resetPipe = () => { for (const k of Object.keys(pipe)) if (k !== 'loadMs') pipe[k] = 0; }; // loadMs belongs to the chat
 const pipeTotal = () => pipe.hookMs + pipe.regexMs + pipe.markdownMs + pipe.sanitizeMs;
 /** Regex time as a share of the timed display renders (0..1), null before anything was timed. */
@@ -2009,10 +2372,10 @@ const regexShare = () => {
     const total = pipeTotal();
     return total > 0 ? pipe.regexMs / total : null;
 };
-/** Average cost of a full (uncached) display pass, for the ⑨ savings estimate. */
+/** Average cost of a full (uncached) display pass, without the setup. */
 const avgPassMs = () => {
     const full = pipe.passes - pipe.htmlHits;
-    return full > 0 ? pipeTotal() / full : 0;
+    return full > 0 ? (pipeTotal() - pipe.setupMs) / full : 0;
 };
 
 // ⑨ the sanitized HTML: SillyTavern sanitizes every message it shows, a stored one too, and DOMPurify was most of a
@@ -2100,14 +2463,7 @@ function sanitizeKept(purify, orig, sp, dirty, config) {
     if (typeof out !== 'string' || !sp.store) return out;
     // kept where it is missing: ⑨'s memory (not for a result read from the row: the row holds it), and the message's
     // row, which ⑨ can have written anew without it
-    if (kept === undefined) {
-        const size = (sk.length + out.length) * 2;
-        const maxBytes = cfg.htmlMemoMaxMB * MB;
-        if (size <= maxBytes) {
-            htmlMemo.set(SAN_PREFIX + sk, out, size);
-            htmlMemo.trim(cfg.htmlMemoMaxEntries, maxBytes);
-        }
-    }
+    if (kept === undefined) keepHtml(SAN_PREFIX + sk, out);
     if (own && own.sk !== sk && cfg.persist && out.length <= cfg.persistMaxLen) {
         const { id, chat, at, n, ...fields } = own; // eslint-disable-line no-unused-vars -- set anew by storePersisted()
         storePersisted(sp.id, { ...fields, s: out, sk });
@@ -2158,11 +2514,15 @@ function wrapSanitize() {
                 pipe.htmlHits++;
                 if (passHit === 'persist') pipe.savedHits++;
                 pipe.htmlHitMs += t4 - passT0;
+                pipe.htmlSavedMs += passFullMs - (t4 - passT0);
             } else {
                 pipe.hookMs += tk - passT0;
                 pipe.regexMs += t1 - tk;
                 pipe.markdownMs += t2 - t1;
                 pipe.sanitizeMs += t4 - t3;
+                pipe.setupMs += setupMs;
+                // a render that did the setup was slow all through (nothing was compiled yet): it is no measure of the next one
+                if (passKept && setupMs < SETUP_MS) for (const kept of [htmlMemo.map.get(passKept.key), persistMem.get(passKept.id)]) if (kept) kept.ms = t4 - passT0 - setupMs;
                 if ((pipe.passes - pipe.htmlHits) % ADAPTIVE_EVERY_PASSES === 0) adaptiveLight = regexShare() < ADAPTIVE_SHARE;
             }
             statsDirty = true;
@@ -2207,6 +2567,12 @@ function watchConverter(conv) {
         };
     }
 }
+const readable = (html) => String(html).replace(/&#(?:x([\da-f]{1,6})|(\d{1,7}));/gi, (entity, hex, dec) => {
+    const code = hex ? parseInt(hex, 16) : Number(dec);
+    return code > 0x10ffff || '<>&"\''.includes(String.fromCodePoint(code)) ? entity : String.fromCodePoint(code);
+});
+/** Whether two conversions of a text are the same: showdown writes each letter of <a@b.c> as an entity it picks at random. */
+const sameHtml = (a, b) => a === b || readable(a) === readable(b);
 /** The conversion of a display pass's text, kept or made and kept; undefined to convert as usual. */
 function markdownKept(conv, orig, text) {
     const escapes = powerUserSettings?.markdown_escape_strings;
@@ -2222,7 +2588,7 @@ function markdownKept(conv, orig, text) {
             return kept;
         }
         const out = orig.call(conv, text);
-        if (out !== kept) {
+        if (!sameHtml(out, kept)) {
             mdOff = true;
             pipe.mdFallbacks++;
             console.warn('[RegexPerf] ⑨ kept markdown conversion differed from the converter\'s own (a showdown extension that reads state of its own?): converting every render for this session', { expected: String(out).slice(-200), got: kept.slice(-200) });
@@ -2232,14 +2598,7 @@ function markdownKept(conv, orig, text) {
         return out;
     }
     const out = orig.call(conv, text);
-    if (mdStore && typeof out === 'string') {
-        const size = (key.length + out.length) * 2;
-        const maxBytes = cfg.htmlMemoMaxMB * MB;
-        if (size <= maxBytes) {
-            htmlMemo.set(key, out, size);
-            htmlMemo.trim(cfg.htmlMemoMaxEntries, maxBytes);
-        }
-    }
+    if (mdStore && typeof out === 'string') keepHtml(key, out);
     return out;
 }
 /**
@@ -2296,7 +2655,7 @@ const recentPasses = [];
 const RECENT_PASSES_MS = 10000;
 const RECENT_PASSES_MAX = 1024;
 // The pass burst that ends at CHAT_CHANGED is the chat's first render, ⑨/⑤ hits included (a new one starts when
-// SillyTavern empties the chat, see watchChatClear()).
+// SillyTavern is about to print a chat, see readBeforePrint()).
 let passBurstStart = 0;
 let passLastEnd = -Infinity;
 function notePass(start, end) {
@@ -2375,8 +2734,8 @@ function observeLongTasks() {
 }
 
 // ⑨ HTML cache: key (see keyFor) -> the HTML at our AFTER_MARKDOWN hook. A hit returns an empty text at BEFORE_REGEX,
-// so no script runs, and a placeholder at AFTER_REGEX, so markdown runs on a few characters; the stored HTML takes over at AFTER_MARKDOWN and
-// DOMPurify still runs on it. Least recently used entries go first, by count and by estimated size.
+// so no script runs, and a placeholder at AFTER_REGEX, so markdown runs on a few characters; the stored HTML takes over
+// at AFTER_MARKDOWN, and its sanitized form is kept too (sanitizeKept()). Least recently used entries go first, by count and by estimated size.
 const HTML_PLACEHOLDER = 'rpk';
 class Lru {
     constructor() {
@@ -2413,20 +2772,82 @@ class Lru {
     }
 }
 const htmlMemo = new Lru();
+/** Drops ⑨'s oldest entries past its limits: messages, each with an entry for its HTML and one for what either option keeps. */
+const trimHtml = () => htmlMemo.trim(cfg.htmlMemoMaxEntries * (1 + Number(cfg.sanitizeMemo) + Number(cfg.markdownMemo)), cfg.htmlMemoMaxMB * MB);
+/** Keeps a value in ⑨; false for one larger than its whole limit, which would flush the rest. */
+function keepHtml(key, value) {
+    const size = (key.length + value.length) * 2;
+    if (size > cfg.htmlMemoMaxMB * MB) return false;
+    htmlMemo.set(key, value, size);
+    trimHtml();
+    return true;
+}
 let htmlHit = null; // the HTML to return at AFTER_MARKDOWN for this pass
+const hitsHeld = []; // htmlHit of the passes whose AFTER_REGEX hooks are running: one of those can format another message
+let installed = null; // {version, names, sig}: see installedSig()
+/** SillyTavern's version (with a git install's branch and commit) and the names of the installed extensions. */
+function installedSig() {
+    const version = st.displayVersion;
+    const names = extensionsModule.extensionNames;
+    if (installed?.version !== version || installed.names !== names) installed = { version, names, sig: fnv1a(version + '\u0000' + [...names ?? []].sort().join()) };
+    return installed.sig;
+}
+let afterRegexHooks = null; // SillyTavern's own list of the hooks between the regex scripts and markdown: {fn, order} each
+let ownHooks = []; // this extension's two in it
+let hooksSeen = { count: 0, sig: '' };
+/**
+ * Calls add(), which adds a hook to a stage, and returns SillyTavern's list of that stage's hooks. It gives the list to
+ * nobody, and to note the hooks as they are added would miss those of an extension that started before this one: the list
+ * is taken as addHook() looks it up.
+ */
+function hookListOf(stage, add) {
+    const { get } = Map.prototype;
+    let list = null;
+    Map.prototype.get = function (key) {
+        const value = get.call(this, key);
+        if (key === stage) list = value;
+        return value;
+    };
+    try { add(); } finally { Map.prototype.get = get; }
+    return Array.isArray(list) ? list : null;
+}
+/**
+ * The hooks other extensions have there now: order and code. An extension can start after SillyTavern printed the last
+ * chat (which it loads at its own start), so the installed ones alone do not say whether its hook shaped a stored result.
+ */
+function hooksSig() {
+    const count = afterRegexHooks?.length ?? 0;
+    if (hooksSeen.count !== count) {
+        const others = afterRegexHooks.filter(hook => !ownHooks.includes(hook));
+        hooksSeen = { count, sig: others.length ? fnv1a(others.map(({ fn, order }) => order + ':' + String(fn)).sort().join('\u0000')) : '' };
+    }
+    return hooksSeen.sig;
+}
+let converterSeen = null; // {conv, count, sig}: see converterSig()
+/** The extensions the markdown converter has now, added late in the same way. */
+function converterSig() {
+    const all = st.converter?.getAllExtensions?.();
+    if (!all) return '';
+    const count = all.language.length + ':' + all.output.length;
+    if (converterSeen?.conv !== st.converter || converterSeen.count !== count) {
+        const parts = [...all.language, ...all.output].map(e => [e.type, e.regex, e.replace, e.filter].map(String).join('\u0001'));
+        converterSeen = { conv: st.converter, count, sig: fnv1a(parts.join('\u0000')) };
+    }
+    return converterSeen.sig;
+}
 /**
  * The power_user settings that change the markdown stage, for the ⑨ key (not "show names": the name prefix comes off
- * after the stored HTML), and the extensions turned off: Regex itself (no scripts run then), and the others, whose
- * formatter hooks and showdown extensions may have shaped the stored HTML.
+ * after the stored HTML), the extensions turned off (Regex itself: no scripts run then), SillyTavern's version, the
+ * installed extensions, and the formatter hooks and showdown extensions there are now, which shape the stored HTML.
  */
 function pipeVersion() {
     const pu = powerUserSettings;
     if (!pu) return '';
     const off = extensionSettings.disabledExtensions;
-    return fnv1a([pu.auto_fix_generated_markdown, pu.encode_tags, pu.reasoning?.prefix, pu.reasoning?.suffix, pu.markdown_escape_strings, Array.isArray(off) ? [...off].sort().join() : ''].map(String).join('\u0000'));
+    return fnv1a([pu.auto_fix_generated_markdown, pu.encode_tags, pu.reasoning?.prefix, pu.reasoning?.suffix, pu.markdown_escape_strings, Array.isArray(off) ? [...off].sort().join() : '', installedSig(), hooksSig(), converterSig()].map(String).join('\u0000'));
 }
 
-// ④ paragraph cache (compromise mode): while a reply streams, its finished paragraphs' HTML is kept, so showdown and
+// ④ paragraph cache (with or without the compromise mode): while a reply streams, its finished paragraphs' HTML is kept, so showdown and
 // DOMPurify run on the paragraph being written (showdown joins blocks with a line break, so the parts equal the whole).
 // A message's first split renders are compared with whole ones; a difference sends it back to whole renders.
 const paraViews = new Map(); // stream key -> {messageId, sep, tailStart, head, html, pre, san, checks, sanChecks, off}
@@ -2545,7 +2966,8 @@ function paragraphPass(conv, orig, text) {
     let view = paraViews.get(streamKey);
     if (view?.off || text.includes(PARA_MARK)) return null;
     let cut;
-    if (view && text.startsWith(view.sep)) { // the known boundary stands: scan after it only
+    // the known boundary stands: scan after it only (unless a script took out what followed it, a <think> block that has closed)
+    if (view && text.startsWith(view.sep) && !JOINS_HEAD.test(/^(?:[ \t]*\n)*(.*)/.exec(text.slice(view.tailStart))[1])) {
         cut = paragraphCut(text, view.tailStart);
         if (cut === null) cut = { headEnd: view.head.length, tailStart: view.tailStart };
     } else {
@@ -2567,11 +2989,13 @@ function paragraphPass(conv, orig, text) {
         view.pre = view.san = null;
     }
     const tailHtml = orig.call(conv, tail);
+    // the same heading again in the reply: showdown numbers its id (one-1), which the tail alone does not tell
+    for (const [, id] of tailHtml.matchAll(/<h[1-6] id="([^"]*)"/g)) if (view.html.includes(`id="${id}"`)) return null;
     if (view.checks > 0) {
         view.checks--;
         const whole = orig.call(conv, text);
         const split = view.html + '\n' + tailHtml;
-        if (whole !== split) return paraOff(view, 'markdown', whole, split);
+        if (!sameHtml(whole, split)) return paraOff(view, 'markdown', whole, split);
     }
     pipe.paraPasses++;
     if (hit) pipe.paraHits++;
@@ -2615,6 +3039,15 @@ const clearStreamCaches = () => { streamViews.clear(); paraViews.clear(); };
 let streamView = null; // the view this pass formats
 let streamTail = null; // raw text this pass appends after the regex stage
 
+let burst = null;
+/** getContext() for the hooks: SillyTavern makes an object of 200 properties on each call, so a chat's print shares one. */
+function burstContext() {
+    if (burst?.chat !== st.chat || burst.name1 !== st.name1 || burst.name2 !== st.name2 || burst.characterId !== st.this_chid) {
+        burst = ctx();
+        queueMicrotask(() => { burst = null; });
+    }
+    return burst;
+}
 // A message's depth as messageFormatting() counts it (non-system messages after it), from one table per synchronous
 // render burst (dropped by a microtask).
 let depthTable = null;
@@ -2636,15 +3069,14 @@ function depthAt(chat, i) {
 function resetPass() {
     resetPassKeepTiming();
     passT0 = passTk = passT1 = passT2 = null;
-    passHit = null;
+    passHit = passKept = null;
+    setupMs = 0;
     sanPass = null;
     paraSplit = paraHeadPre = null;
 }
 /** Cleared at AFTER_MARKDOWN; the pass timing stays for the sanitize wrapper. */
 function resetPassKeepTiming() {
-    bypass = null;
-    bypassOld = false;
-    passRest = streamApply = displayPass = passVolatile = false;
+    bypass = bypassOld = passRest = streamApply = displayPass = passVolatile = false;
     pending = streamView = streamTail = streamKey = passChName = passStatic = passStaticTrim = passMessageId = htmlHit = null;
     mdStore = false;
 }
@@ -2674,7 +3106,7 @@ function streamPass(mes, c) {
 }
 
 // Part of every ⑤/⑨ key: a release that changes how results are made bumps it, so rows an older one stored are made again.
-const RESULT_FORMAT = 2;
+const RESULT_FORMAT = 3;
 
 /**
  * The ⑤/⑨ key of a message: a 64-bit hash of its text and its length, the author, the display scripts, which
@@ -2686,28 +3118,30 @@ function keyFor(mes, c, msg, context) {
     const { displayVersion, depthRules } = ensureInfo();
     let depths = '';
     if (depthRules.length) {
+        // a hidden message has a depth since SillyTavern 1.20.1 and none before: the mark tells it from a visible one there
         const depth = depthAt(chat, c.messageId);
-        depths = msg.is_system ? ':*' : ':' + depthRules.map(([min, max]) => (depth < min || depth > max ? 0 : 1)).join('');
+        depths = (msg.is_system ? ':*' : ':') + depthRules.map(([min, max]) => (depth < min || depth > max ? 0 : 1)).join('');
     }
     const statics = staticKeyFor(2, context);
     // the placement decides which scripts run: USER_INPUT, SLASH_COMMAND (narrator) or AI_OUTPUT
-    const placement = c.isReasoning ? ':r' : c.isUser ? ':u' : msg.extra?.type === 'narrator' ? ':n' : '';
-    // before the |, ⑤'s row id: the text, its placement and speaker tell apart the messages of a chat; what follows
-    // (scripts, names, depth, settings) replaces a message's row when it changes
-    return hash64(mes) + ':' + mes.length + placement + ':' + fnv1a(String(c.ch_name ?? c.characterName)) + '|' + RESULT_FORMAT + ':' + displayVersion + depths + ':' + statics + ':' + pipeVersion();
+    const placement = c.isReasoning ? ':r' : placementOf(c.isUser, msg);
+    // before the |, ⑤'s row id; what follows (scripts, names, depth, settings) replaces a message's row when it changes
+    return messageIdOf(mes, placement, c.ch_name ?? c.characterName) + '|' + RESULT_FORMAT + ':' + displayVersion + depths + ':' + statics + ':' + pipeVersion();
 }
+const placementOf = (isUser, msg) => (isUser ? ':u' : msg.extra?.type === 'narrator' ? ':n' : '');
+/** A message in ⑤'s row ids: its text, placement and speaker tell apart the messages of a chat. */
+const messageIdOf = (mes, placement, name) => hash64(mes) + ':' + mes.length + placement + ':' + fnv1a(String(name));
 
 /**
- * Shows stored HTML (source: 'html' ⑨, 'persist' ⑤; at: when it was made): it takes over at AFTER_MARKDOWN. The regex
+ * Shows stored HTML (source: 'html' ⑨, 'persist' ⑤; at: when it was made, ms: how long that took): it takes over at AFTER_MARKDOWN. The regex
  * stage gets an empty text, on which getRegexedString() runs no script at all (a placeholder still went through every
  * one: its find pattern's macros, the engine's cache, a replace), and AFTER_REGEX hands on the placeholder.
  */
-function serveHtml(html, source, at, c, msg, chat) {
-    bypass = source;
-    bypassOld = at < statsSince;
+function serveHtml(html, source, { at, ms }, c, msg, chat) {
     htmlHit = html;
     passHit = source;
-    countBypass(c, msg, chat, source, bypassOld);
+    passFullMs = ms ?? avgPassMs(); // not known for a render with setup, or a row of an older version
+    countBypass(c, msg, chat, source, at < statsSince);
     return '';
 }
 
@@ -2719,9 +3153,9 @@ const PLACEMENT = engine.regex_placement ?? { USER_INPUT: 1, AI_OUTPUT: 2, SLASH
 function countBypass(c, msg, chat, source, old) {
     if (extensionSettings.disabledExtensions?.includes('regex')) return; // no script would have run
     const placement = c.isReasoning ? PLACEMENT.REASONING : c.isUser ? PLACEMENT.USER_INPUT : msg.extra?.type === 'narrator' ? PLACEMENT.SLASH_COMMAND : PLACEMENT.AI_OUTPUT;
-    const depth = msg.is_system ? null : depthAt(chat, c.messageId); // a hidden message has none: no depth limit applies
+    const depth = depthAt(chat, c.messageId);
     for (const { info, placement: where, min, max } of ensureInfo().display) {
-        if (!where.includes(placement) || (depth !== null && (depth < min || depth > max))) continue;
+        if (!where.includes(placement) || depth < min || depth > max) continue;
         const stat = statOfInfo(info);
         stat.bypass++;
         if (source === 'html') stat.htmlBypass++;
@@ -2733,8 +3167,8 @@ function countBypass(c, msg, chat, source, old) {
 function statOfInfo(info) {
     const stat = getStat(info.statKey, info);
     if (stat.needle === null) {
-        const { safe, probe } = analysisOf(info);
-        Object.assign(stat, { name: info.name, ids: info.ids, needle: info.needle, redos: info.redos, safe, probe });
+        const { safe, calm, probe } = analysisOf(info);
+        Object.assign(stat, { name: info.name, ids: info.ids, needle: info.needle, redos: info.redos, safe, calm, probe });
         if (info.raw) stat.src = info.raw;
         for (const id of info.ids) statById.set(id, stat);
     }
@@ -2754,7 +3188,10 @@ function installPersistHooks() {
     mf.addHook((mes, c) => {
         resetPass();
         displayPass = true;
-        queueMicrotask(resetPass); // should messageFormatting() throw between the hooks, the next task starts clean
+        queueMicrotask(() => { // should messageFormatting() throw between the hooks, the next task starts clean
+            resetPass();
+            hitsHeld.length = 0;
+        });
         if (c.messageId < 0 || c.isSystem || inert) return mes;
         try {
             passT0 = performance.now();
@@ -2787,9 +3224,11 @@ function installPersistHooks() {
             return out;
         }
         if (!wantHtml && !wantPersist) return mes;
-        const context = ctx(); // one snapshot for the whole hook
+        const context = burstContext();
         const msg = context.chat?.[c.messageId];
         if (!msg) return mes;
+        // "Non-markdown strings" with a macro such as {{getvar}}: SillyTavern evaluates it on every conversion, so no key holds it
+        if (MACRO.test(String(powerUserSettings?.markdown_escape_strings ?? '').replace(staticMacro, ''))) return mes;
         // SillyTavern prints a chat before CHAT_CHANGED: the chat this pass belongs to is read here
         if (wantPersist) loadPersisted(context);
         const key = keyFor(mes, c, msg, context);
@@ -2799,8 +3238,8 @@ function installPersistHooks() {
         if (wantHtml) {
             const hit = htmlMemo.get(key);
             if (hit) {
-                if (id !== null && !measurePass && persistMem.get(id)?.k !== key && hit.value.length <= cfg.persistMaxLen) storePersisted(id, { k: key, h: hit.value }); // ⑤ learns it too
-                return serveHtml(hit.value, 'html', hit.at, c, msg, context.chat);
+                if (id !== null && !measurePass && persistMem.get(id)?.k !== key && hit.value.length <= cfg.persistMaxLen) storePersisted(id, { k: key, h: hit.value, ms: hit.ms }); // ⑤ learns it too
+                return serveHtml(hit.value, 'html', hit, c, msg, context.chat);
             }
         }
         if (wantPersist) {
@@ -2808,14 +3247,14 @@ function installPersistHooks() {
             if (e && e.k === key) {
                 if (e.h == null) { // a text stored while ⑨ was off: with ⑨ on, the HTML made of it takes its place
                     persistStats.hits++;
-                    bypass = 'persist';
+                    bypass = true;
                     bypassOld = e.at < statsSince;
                     if (wantHtml && !measurePass) pending = { id, key, input: mes, html: true };
                     return e.same ? mes : String(e.v ?? mes);
                 }
                 if (wantHtml) { // without ⑨ its HTML is not shown: the message is formatted again
                     persistStats.hits++;
-                    return serveHtml(String(e.h), 'persist', e.at, c, msg, context.chat);
+                    return serveHtml(String(e.h), 'persist', e, c, msg, context.chat);
                 }
             }
         }
@@ -2826,10 +3265,12 @@ function installPersistHooks() {
     // After regex: append ④'s raw tail, or store the computed text for ⑤ (HTML is stored a stage later).
     mf.addHook((mes) => {
         if (passT0 !== null) passT1 = performance.now();
+        bypass = bypassOld = false; // the message's own scripts are done: what runs from here is another extension's call
         mdStore = !passVolatile && !measurePass; // the markdown stage next: its conversion may be kept (⑨)
         const tail = streamTail;
         const view = streamView;
         const p = pending; // null after a hit
+        hitsHeld.push(htmlHit);
         try {
             ensureShowdownWrapped(); // the markdown stage comes next
             if (htmlHit !== null) return HTML_PLACEHOLDER; // the regex stage got an empty text (serveHtml()): the placeholder goes on
@@ -2849,6 +3290,12 @@ function installPersistHooks() {
             return tail !== null && htmlHit === null ? mes + tail : mes; // ④'s raw tail still follows the formatted lines
         }
     }, { stage: mf.stage.AFTER_REGEX, order: HOOK_FIRST });
+    // a hook of another extension that formatted a message itself has gone through all of ours: the hit it took is put back
+    afterRegexHooks = hookListOf(mf.stage.AFTER_REGEX, () => mf.addHook((mes) => {
+        if (hitsHeld.length) htmlHit = hitsHeld.pop();
+        return mes;
+    }, { stage: mf.stage.AFTER_REGEX, order: HOOK_LAST }));
+    ownHooks = afterRegexHooks?.slice(-2) ?? []; // added last, one after the other
 
     // After markdown: serve the ⑨ hit, or store the HTML just made (⑨ in memory, ⑤ in IndexedDB).
     mf.addHook((mes) => {
@@ -2868,16 +3315,9 @@ function installPersistHooks() {
         if (passT0 !== null) passT2 = now; // closed by the sanitize wrapper
         if (hit !== null) return hit;
         if (p?.html && !volatile) {
+            passKept = p;
             try {
-                if (cfg.htmlMemo) {
-                    const size = (p.key.length + mes.length) * 2;
-                    const maxBytes = cfg.htmlMemoMaxMB * MB;
-                    if (size <= maxBytes) {
-                        htmlMemo.set(p.key, mes, size);
-                        htmlMemo.trim(cfg.htmlMemoMaxEntries, maxBytes);
-                        pipe.htmlStores++;
-                    }
-                }
+                if (cfg.htmlMemo && keepHtml(p.key, mes)) pipe.htmlStores++;
                 if (p.id !== null && cfg.persist && mes.length <= cfg.persistMaxLen) storePersisted(p.id, { k: p.key, h: mes });
             } catch (e) {
                 fault(t`Storing a rendered message`, e); // the message itself is shown as made
@@ -2928,7 +3368,8 @@ const fmtNeedles = (r) => {
 const avoided = (r) => r.skipped + r.hits + r.streamSkipped + r.bypass;
 const savedMs = (r) => {
     const ran = r.calls / (r.calls + r.skipped + r.hits || 1);
-    return (r.skipped + r.hits + (r.streamSkipped + r.bypass) * ran) * avgMs(r);
+    const searchMs = r.calls ? Math.max(0, r.totalMs - r.replMs) / r.calls : 0; // a run ② skips had no match to replace
+    return r.skipped * searchMs + (r.hits + (r.streamSkipped + r.bypass) * ran) * avgMs(r);
 };
 /** Whether the script is in use as it ran: not turned off, edited or removed since. */
 const isLive = (r) => ensureInfo().live.has(r.key);
@@ -2955,8 +3396,20 @@ const conflictText = (c) => (c.confirmed
     ? t`"${c.earlier.name}" runs first and removes what "${c.later.name}" would have matched: ${c.count} times`
     : t`"${c.earlier.name}" runs first and removes the literal "${c.later.name}" looks for: ${c.count} times (match not verified: a long input, or a pattern too costly to run again)`);
 const spikeText = (sp) => t`Last spike: ${fmtMs(sp.ms)} ms on ${sp.len} characters, starting ${JSON.stringify(sp.head)}`;
-/** The message a spike happened on, null when unknown or while another chat is open (the number is another message there). */
-const spikeMessage = (sp) => (sp.messageId != null && sp.chat === persistChatKeyNow() ? sp.messageId : null);
+/** What tells a message from the others once a deleted one has shifted the numbers. */
+const messageMark = (msg) => (msg ? { size: String(msg.mes).length, text: fnv1a(String(msg.mes)), sent: msg.send_date ? `${msg.send_date} ${msg.name}` : null } : null);
+/**
+ * The number the message of a spike has now: its old one while the message there is still it (edited or swiped, say),
+ * else that of the message with its text. Null when it is gone or unknown, or while another chat is open.
+ */
+function spikeMessage(sp) {
+    if (sp.messageId == null || !sp.of || sp.chat !== persistChatKeyNow()) return null;
+    const { size, text, sent } = sp.of;
+    const here = messageMark(st.chat?.[sp.messageId]);
+    if (here && (here.text === text || (sent && here.sent === sent))) return sp.messageId;
+    const at = st.chat?.findIndex?.(msg => String(msg?.mes).length === size && fnv1a(String(msg.mes)) === text) ?? -1; // the size first: a chat's whole text takes a while to hash
+    return at < 0 ? null : at;
+}
 /** " (#12)": that message. */
 const spikeMes = (sp) => {
     const id = spikeMessage(sp);
@@ -2968,8 +3421,11 @@ const boostText = (n) => t`⑩ slow patterns: ${n} runs in the faster way`;
 /** What ⑩ makes of a pattern with a backtracking risk. */
 const safeText = (r) => (settings.boost && r.safe ? t`⑩ runs it in an equivalent form without the risk.` : '');
 const fastText = (n) => t`⑥ fast path: ${n} runs without SillyTavern's callback`;
-/** Rows that never ran nor were skipped are left out of the table (with ① off, a script ⑧ turned off keeps its row). */
-const active = (r) => r.tripped || r.calls + avoided(r) + r.fused > 0;
+/**
+ * Rows that never ran nor were skipped are left out of the table. With ① off, a script ⑧ turned off keeps its row, as does
+ * one ⑪ found in the last session, while a script still has that pattern.
+ */
+const active = (r) => (r.tripped && (!r.froze || isLive(r))) || r.calls + avoided(r) + r.fused > 0;
 const badge = (text, title, cls = '', attrs = '') => ` <span class="rpk-badge interactable${cls ? ' ' + cls : ''}" role="button" tabindex="0"${attrs} title="${esc(title)}">${text}</span>`;
 /** A clickable icon of the panel: a button to screen readers, focusable, and Enter clicks it (SillyTavern's .interactable). */
 const icon = (cls, title) => `<span class="${cls} interactable" role="button" tabindex="0" title="${esc(title)}"></span>`;
@@ -2979,12 +3435,15 @@ const spikeHistory = (r, id) => r.spikes.slice(1, 5).map(sp => '\n' + t`${fmtMs(
 /** A row's warnings: words for the report, or badges for the panel. */
 function warnings(r, badges = false) {
     const conflicted = conflictsOf(r);
+    const stress = stressOf(r);
+    const tried = stress?.len ? '\n' + t`Stress test: ${stressRun(stress)}` : '';
     const spikeId = badges && r.spike ? spikeMessage(r.spike) : null;
     return [
-        r.redos.severity === 'exp' && (badges ? badge('(a+)+', [t`Exponential backtracking: ${redosReason(r.redos)}. ${redosSuggestion(r.redos)}`, safeText(r)].filter(Boolean).join('\n')) : t`exponential backtracking (${redosReason(r.redos)})`),
-        r.redos.severity === 'poly' && (badges ? badge('a*a*', t`Polynomial backtracking: ${redosReason(r.redos)}. ${redosSuggestion(r.redos)}`) : t`polynomial backtracking (${redosReason(r.redos)})`),
+        r.redos.severity === 'exp' && (badges ? badge('(a+)+', [t`Exponential backtracking: ${redosReason(r.redos)}. ${redosSuggestion(r.redos)}`, safeText(r)].filter(Boolean).join('\n') + tried) : t`exponential backtracking (${redosReason(r.redos)})`),
+        r.redos.severity === 'poly' && (badges ? badge('a*a*', t`Polynomial backtracking: ${redosReason(r.redos)}. ${redosSuggestion(r.redos)}` + tried) : t`polynomial backtracking (${redosReason(r.redos)})`),
+        stress?.slow && (badges ? badge('stress', tried.trim()) : t`over ${STRESS_MS} ms in the stress test`),
         r.fused > 0 && (badges ? badge('fuse', t`${r.fused} inputs over ${settings.fuseLen} characters were skipped by the fuse`) : t`fused`),
-        r.tripped && (badges ? badge('off', t`Turned off by the circuit breaker: ${r.slowRuns} runs took over ${settings.breakerMs} ms. Click to turn it back on.`, 'rpk-undo', ` data-trip="${r.tripId}"`) : t`breaker`),
+        r.tripped && (badges ? badge('off', r.froze ? t`Froze the page: off until you turn it back on or edit its pattern. Click to turn it back on.` : t`Turned off by the circuit breaker: ${r.slowRuns} runs took over ${settings.breakerMs} ms. Click to turn it back on.`, 'rpk-undo', ` data-trip="${r.tripId}"`) : r.froze ? t`froze the page` : t`breaker`),
         r.maxMs > SPIKE_MS && (badges ? badge('⚡', t`One run took ${fmtMs(r.maxMs)} ms (more than ${SPIKE_MS} ms)` + (r.spike ? '\n' + spikeText(r.spike) + spikeHistory(r, spikeId) : ''), 'rpk-spike', spikeId !== null ? ` data-mesid="${spikeId}"` : '') : t`spike`),
         conflicted.length > 0 && (badges ? badge('⇅', conflicted.map(conflictText).join('\n')) : t`order conflict`),
         ineffective(r) && (badges ? badge('∅', t`Ran ${r.calls} times without ever matching: consider turning it off`) : t`no match`),
@@ -3055,7 +3514,7 @@ function pipelineSummary() {
         htmlHits: pipe.htmlHits,
         savedHits: pipe.savedHits,
         htmlStores: pipe.htmlStores,
-        htmlSavedMs: Math.max(0, pipe.htmlHits * avgPassMs() - pipe.htmlHitMs), // a hit still pays the placeholder markdown and the sanitizing
+        htmlSavedMs: Math.max(0, pipe.htmlSavedMs),
         paragraph: { passes: pipe.paraPasses, hits: pipe.paraHits, fallbacks: pipe.paraFallbacks },
         sanitized: { hits: pipe.sanHits, fallbacks: pipe.sanFallbacks, off: sanOff }, // ⑨'s kept sanitized HTML
         markdown: { hits: pipe.mdHits, fallbacks: pipe.mdFallbacks, off: mdOff }, // ⑨'s kept markdown conversions
@@ -3095,8 +3554,9 @@ const DB_STORE = 'results';
 const FLUSH_MS = 200;
 let persistDb = null;
 let persistDbOpening = null; // the opening promise
+let persistCount = null; // the count of the rows in it under way (a promise): what writes waits for it
 let persistDbFailed = false; // IndexedDB could not be opened in this browser
-let persistDbBytes = 0; // estimated size of all rows, all chats (measured at the first open, kept up to date)
+let persistDbBytes = 0; // estimated size of all rows, all chats (counted at the first open, kept up to date)
 let persistDbRows = 0;
 let persistChatKey = null; // the chat persistMem holds, null when no chat is open
 const persistMem = new Map(); // this chat's rows by id
@@ -3110,6 +3570,9 @@ let dbJobs = Promise.resolve();
 const inTurn = (job) => (dbJobs = dbJobs.then(job, job));
 let persistForgetting = 0; // deletions of deleted chats' rows under way (counted in `pending` too, see forgetChats())
 let persistLoaded = true; // this chat's rows have been read (or there is nothing to read)
+let persistRead = null; // the read of this chat's rows (a promise)
+let persistShown = null; // the read of those it is about to show, in a long chat (a promise; see shownIds())
+let persistEvicting = false; // evictPersisted() at work: reads wait for it
 let persistLastAt = 0; // `at` is strictly increasing, so rows of the same millisecond still age in order
 let persistLoadGen = 0; // bumped by every read and clear, so an overtaken read puts nothing back
 const countDb = (bytes, rows) => {
@@ -3143,15 +3606,13 @@ function openPersistDb() {
                 store.createIndex('chat', 'chat');
                 store.createIndex('age', ['at', 'n']); // a key cursor gives sizes oldest first without reading rows
             };
-            const db = await idbDone(req);
+            const db = persistDb = await idbDone(req);
             db.onclose = () => { persistDb = persistDbOpening = null; }; // the browser closed it: opened again on the next use
             db.onversionchange = () => {
                 db.close();
                 db.onclose();
             };
-            // a flush meanwhile waits for the count, so its rows are counted as pending, not lost between the two
-            await measurePersistDb(db);
-            persistDb = db;
+            persistCount = measurePersistDb(db); // not in the way of a chat's rows: it goes through those of every chat
             return db;
         } catch (e) {
             persistDbFailed = true;
@@ -3167,18 +3628,22 @@ function openPersistDb() {
 async function measurePersistDb(db) {
     let bytes = 0;
     let rows = 0;
-    const counted = new Map(); // id -> size of the open chat's rows, which can be stored again during the scan
+    const older = new Map(); // id of a pending row -> the size of the one it replaces, if any
     try {
-        await eachKey(storeOf(db).index('age').openKeyCursor(), ({ key: [, n], primaryKey: id }) => {
-            if (persistPending.has(id)) return;
+        await eachKey(storeOf(db).index('age').openKeyCursor(), ({ key: [, n] }) => {
             bytes += n;
             rows++;
-            if (persistChatKey !== null && id.startsWith(persistChatKey)) counted.set(id, n);
         });
+        for (let ids; (ids = [...persistPending.keys()].filter(id => !older.has(id))).length;) { // some can come meanwhile
+            const store = storeOf(db);
+            await Promise.all(ids.map(async (id) => { older.set(id, (await idbDone(store.get(id)))?.n); }));
+        }
     } catch { /* an unreadable store counts as empty */ }
+    if (db !== persistDb) return; // closed meanwhile: counted again when it is opened
     for (const [id, row] of persistPending) {
-        bytes += row.n - (counted.get(id) ?? 0);
-        if (!counted.has(id)) rows++;
+        const was = older.get(id);
+        bytes += row.n - (was ?? 0);
+        if (was === undefined) rows++;
     }
     persistBlind.clear();
     persistDbBytes = bytes;
@@ -3198,47 +3663,69 @@ function persistIdOf(key) {
     return persistChatKey + '\u0000' + key.slice(0, key.indexOf('|'));
 }
 
+const READ_FIRST_FROM = 500; // messages
+const READ_REST_MS = 1000;
 /**
- * Reads the current chat's rows into persistMem, unless that chat is already read or being read. Called at a chat's
- * first display pass (SillyTavern prints a chat before CHAT_CHANGED), when #chat is emptied for the next chat, at
- * CHAT_CHANGED, once at start and when ⑤ is switched (off: nothing is read or kept in memory).
+ * The row ids of the messages SillyTavern prints when it opens this chat. Reading a chat's rows takes about 0.1 ms each:
+ * with thousands, waiting for all of them costs the opening more than they save, so a long chat's last messages come
+ * first and the rest after they are on screen. Empty for a shorter chat, and for a group's, whose messages come later.
+ */
+function shownIds(chatKey) {
+    const count = powerUserSettings?.chat_truncation;
+    if (!count || st.chat.length < READ_FIRST_FROM) return [];
+    return st.chat.slice(-count).map((msg) => {
+        const text = String(msg.extra?.display_text || msg.mes || '');
+        return chatKey + '\u0000' + messageIdOf(text, placementOf(msg.is_user, msg), msg.name);
+    });
+}
+
+/**
+ * Reads the current chat's rows into persistMem, unless that chat is already read or being read. Called right before
+ * SillyTavern prints a chat (readBeforePrint()), at a display pass, at CHAT_CHANGED and when ⑤ is switched (off: nothing
+ * is read or kept in memory).
  */
 function loadPersisted(context) {
     const chatKey = hooksAvailable && settings.persist ? persistChatKeyNow(context) : null;
     if (chatKey === persistChatKey) return;
     persistChatKey = chatKey;
-    persistBlind.clear();
     persistMem.clear();
     persistMemBytes = 0;
     persistLoaded = chatKey === null;
     if (chatKey === null) return;
     const gen = ++persistLoadGen;
     const stale = () => persistChatKey !== chatKey || gen !== persistLoadGen;
-    (async () => {
+    const keep = (rows) => {
+        for (const row of rows) {
+            if (persistMem.has(row.id)) { // stored again during the read: the new row replaced it in the database
+                if (persistBlind.delete(row.id)) countDb(-row.n, -1);
+                continue;
+            }
+            persistMem.set(row.id, row);
+            persistMemBytes += row.n;
+        }
+    };
+    let shown;
+    persistShown = new Promise(ok => { shown = ok; });
+    persistRead = (async () => {
         const db = await openPersistDb();
         if (stale()) return;
         if (db) {
             try {
+                const ids = shownIds(chatKey);
+                if (ids.length) {
+                    const store = storeOf(db);
+                    const first = (await Promise.all(ids.map(id => idbDone(store.get(id))))).filter(Boolean);
+                    if (stale()) return;
+                    keep(first);
+                    if (first.length * 4 > ids.length * 3) { // else their texts are not what is formatted (another extension's hook): all are read
+                        shown();
+                        await new Promise(ok => setTimeout(ok, READ_REST_MS));
+                        if (stale()) return;
+                    }
+                }
                 const rows = await idbDone(storeOf(db).index('chat').getAll(chatKey));
                 if (stale()) return;
-                const old = [];
-                for (const row of rows) {
-                    if (!String(row.k).includes('|')) { // keyed by a version before 0.5.5: never served again
-                        old.push(row.id);
-                        countDb(-row.n, -1);
-                        continue;
-                    }
-                    if (persistMem.has(row.id)) { // stored again during the read: the new row replaced it in the database
-                        if (persistBlind.delete(row.id)) countDb(-row.n, -1);
-                        continue;
-                    }
-                    persistMem.set(row.id, row);
-                    persistMemBytes += row.n;
-                }
-                if (old.length) {
-                    const store = storeOf(db, 'readwrite');
-                    for (const id of old) store.delete(id);
-                }
+                keep(rows);
             } catch (e) { console.warn('[RegexPerf] ⑤ could not read the stored results', e); }
         }
         persistLoaded = true;
@@ -3246,41 +3733,17 @@ function loadPersisted(context) {
     })();
 }
 
-const NEXT_CHAT_WAIT_MS = 3000; // how long after #chat was emptied the next chat's id is looked for
-const NEXT_CHAT_POLL_MS = 16;
-let nextChatTimer = 0;
+const READ_WAIT_MS = 500;
 /**
- * SillyTavern empties #chat, sets the next chat's id once clearChat() is done (selectCharacterById() the character,
- * openCharacterChat() the chat file), then fetches the chat file and prints it. The rows are read as soon as that id
- * is set, so IndexedDB answers while the file is fetched and the first render is served from them; and the renders from
- * here on are the opening of a chat, whatever was rendered just before (a reply that streamed, another chat).
+ * SillyTavern announces a chat it has fetched right before it prints it, and waits for the listeners: the chat's rows are
+ * read by then, so the first render is served from them (a database that does not answer holds it up READ_WAIT_MS at
+ * most, one busy dropping old results not at all). The renders from here on are the opening of a chat, whatever was
+ * rendered just before (a reply that streamed).
  */
-function watchChatClear() {
-    const el = document.getElementById('chat');
-    if (!el) return;
-    new MutationObserver(() => {
-        if (el.firstElementChild) return;
-        passLastEnd = lastCall = -Infinity;
-        watchNextChat();
-    }).observe(el, { childList: true });
-}
-/**
- * Starts reading the rows of the chat SillyTavern opens next, as soon as its id is set: one that is not the chat whose
- * rows are in memory, or not the one open at the clear (until then the previous chat's id can still be set).
- */
-function watchNextChat() {
-    clearTimeout(nextChatTimer);
-    if (!hooksAvailable || !settings.persist) return;
-    const was = persistChatKeyNow();
-    const until = performance.now() + NEXT_CHAT_WAIT_MS;
-    const look = () => {
-        nextChatTimer = 0;
-        const context = ctx();
-        const key = persistChatKeyNow(context);
-        if (key !== null && (key !== persistChatKey || key !== was)) loadPersisted(context); // a no-op where a render read it already
-        else if (performance.now() < until) nextChatTimer = setTimeout(look, NEXT_CHAT_POLL_MS);
-    };
-    nextChatTimer = setTimeout(look, 0);
+async function readBeforePrint() {
+    passLastEnd = lastCall = -Infinity;
+    loadPersisted();
+    if (!persistLoaded && !persistEvicting) await Promise.race([persistRead, persistShown, new Promise(ok => setTimeout(ok, READ_WAIT_MS))]);
 }
 
 /** Keeps a message's result: in memory at once, in IndexedDB at the next flush. */
@@ -3291,10 +3754,11 @@ function storePersisted(id, fields) {
     const old = persistMem.get(id);
     persistMem.set(id, row);
     persistMemBytes += row.n - (old?.n ?? 0);
-    persistStats.stores++;
+    if (old?.k !== row.k) persistStats.stores++; // the sanitized HTML joins its message's row: one result
     if (persistDbFailed) return; // without IndexedDB the row lives as long as the chat is open
-    if (!old && !persistLoaded) persistBlind.add(id);
-    countDb(row.n - (old?.n ?? 0), old ? 0 : 1);
+    const counted = persistPending.get(id) ?? old; // (a chat left and opened again: its rows can still wait for the flush)
+    if (!counted && !persistLoaded) persistBlind.add(id);
+    countDb(row.n - (counted?.n ?? 0), counted ? 0 : 1);
     persistPending.set(id, row);
     if (!persistFlushTimer) persistFlushTimer = setTimeout(flushPersisted, FLUSH_MS);
 }
@@ -3303,6 +3767,11 @@ function storePersisted(id, fields) {
 const flushPersisted = () => inTurn(async () => {
     persistFlushTimer = 0;
     const db = await openPersistDb();
+    await persistCount;
+    if (db && db !== persistDb) { // closed meanwhile (deleted by another tab, say): the next flush opens it again
+        persistFlushTimer ||= setTimeout(flushPersisted, FLUSH_MS);
+        return;
+    }
     if (!db) {
         persistPending.clear();
         statsDirty = true;
@@ -3315,7 +3784,11 @@ const flushPersisted = () => inTurn(async () => {
         if (rows.length) {
             try {
                 const store = storeOf(db, 'readwrite');
-                for (const row of rows) store.put(row);
+                for (const row of rows) {
+                    // stored before its chat's rows were read: the one it replaces is counted too
+                    if (persistBlind.delete(row.id)) store.get(row.id).onsuccess = ({ target: { result: older } }) => { if (older) countDb(-older.n, -1); };
+                    store.put(row);
+                }
                 await txDone(store.transaction);
             } catch (e) {
                 console.warn('[RegexPerf] ⑤ could not store the results', e);
@@ -3353,6 +3826,7 @@ async function afterFailedFlush(db, rows, full) {
 
 /** Deletes rows oldest first (all chats) until the store is down to target bytes. */
 async function evictPersisted(db, target) {
+    persistEvicting = true;
     try {
         const store = storeOf(db, 'readwrite');
         await eachKey(store.index('age').openKeyCursor(), (cur) => {
@@ -3366,7 +3840,11 @@ async function evictPersisted(db, target) {
             }
         });
         await txDone(store.transaction);
-    } catch (e) { console.warn('[RegexPerf] ⑤ could not drop old results', e); }
+    } catch (e) {
+        console.warn('[RegexPerf] ⑤ could not drop old results', e);
+    } finally {
+        persistEvicting = false;
+    }
 }
 
 /** Deletes this chat's rows, also while ⑤ is off; how many there were. */
@@ -3379,6 +3857,7 @@ async function clearPersistedDb() {
     forgetMemory(chatKey, ids);
     await inTurn(async () => {
         const db = await openPersistDb();
+        await persistCount;
         if (!db) return;
         try {
             const store = storeOf(db, 'readwrite');
@@ -3421,6 +3900,7 @@ async function forgetChats(match) {
         if (persistChatKey !== null && match(persistChatKey)) forgetMemory(persistChatKey);
         await inTurn(async () => {
             const db = await openPersistDb();
+            await persistCount;
             if (!db) return;
             const keys = [];
             await eachKey(storeOf(db).index('chat').openKeyCursor(null, 'nextunique'), (cur) => { if (match(cur.key)) keys.push(cur.key); });
@@ -3448,8 +3928,10 @@ export async function cleanUp() {
     settings.persist = false; // no longer among SillyTavern's settings: nothing is stored again before the reload
     clearTimeout(persistFlushTimer);
     persistPending.clear();
+    endFreezeGuard();
     await inTurn(async () => {
         const db = await openPersistDb();
+        await persistCount;
         if (!db) return;
         try {
             const store = storeOf(db, 'readwrite');
@@ -3503,8 +3985,8 @@ function buildReportText() {
     if (s.fast) lines.push(fastText(s.fast));
     if (s.boosted) lines.push(boostText(s.boosted));
     if (s.prep) lines.push(prepText(s.prep));
-    if (s.pipe.available && s.pipe.full) {
-        lines.push(pipeText(s.pipe));
+    if (s.pipe.available && s.pipe.passes) {
+        if (s.pipe.full) lines.push(pipeText(s.pipe));
         if (s.pipe.htmlHits) lines.push(htmlText(s.pipe));
         if (s.pipe.paragraph.passes) lines.push(paraText(s.pipe));
         if (s.pipe.light) lines.push(t`The regex stage is under 2% of the renders: the profiler times 1 run in 64 (adaptive).`);
@@ -3523,6 +4005,8 @@ function buildReportText() {
         lines.push('', t`Order conflicts (an earlier script removed what a later one looks for)`);
         for (const c of conflicts.values()) lines.push(t`${conflictText(c)}, e.g. ${JSON.stringify(c.sample)}`);
     }
+    const stress = stressLines();
+    if (stress.length) lines.push('', ...stress);
     const spikes = s.rows.filter(r => r.spike);
     if (spikes.length) {
         lines.push('', t`Spikes (newest run over ${SPIKE_MS} ms per script)`);
@@ -3568,13 +4052,14 @@ function buildReportData() {
         candidatesToDisable: s.ineffective,
         orderConflicts: [...conflicts.values()].map(c => ({ earlier: c.earlier.name, later: c.later.name, count: c.count, confirmed: c.confirmed, sample: c.sample })),
         invalidPatterns: s.invalid,
+        stress: [...stressed.values()].map(({ statKey, ...run }) => run), // the stress test: each pattern's slowest run, slow: over STRESS_MS
         faults: { count: faultLog.count, first: faultLog.first, steppedAside: inert },
         lint: lintRows().map(row => ({ script: row.info.name, ids: row.info.ids, rule: row.rule, text: row.text, fixable: !!row.fix })),
         rows: s.rows.map((r, i) => ({
             rank: i + 1, name: r.name, pattern: r.src, runs: r.calls, totalMs: r.totalMs, avgMs: avgMs(r), maxMs: r.maxMs, replacerMs: r.replMs,
             matched: r.matched, changed: r.changed, skips: r.skipped, hits: r.hits, streamSkips: r.streamSkipped, bypassed: r.bypass, fastRuns: r.fast, boostedRuns: r.boosted, incrementalRuns: r.incremental,
             sampled: (!!settings.profilerSampling && r.seen > SAMPLE_AFTER) || s.pipe.light, // runs, totals, matched and changed are scaled from 1 run in 8 (64 when adaptive)
-            redos: r.redos, fused: r.fused, broken: r.broken, tripped: r.tripped,
+            redos: r.redos, fused: r.fused, broken: r.broken, tripped: r.tripped, froze: !!r.froze,
             literal: r.needle?.terms ?? [], literalReason: r.needle?.reason ?? null, minLength: r.needle?.minLen ?? 0, warnings: warnings(r), spike: spikeData(r.spike), spikes: r.spikes.map(spikeData),
         })),
     };
@@ -3596,7 +4081,8 @@ function buildReportCsv() {
 
 /** Turns off the script whose name matches (exactly, else as the only one containing it); the message to show. */
 async function turnOffByName(name) {
-    const want = name.trim().toLowerCase();
+    const asked = name.trim().replace(/^(["'])(.*)\1$/s, '$2').trim();
+    const want = asked.toLowerCase();
     if (!want) return t`Usage: /regexperf off <script name>`;
     // each script by its own name: scripts sharing a pattern share a table row, not this command
     const scripts = readGroups().filter(g => g.runs).flatMap(g => g.list).filter(s => s?.findRegex).map(s => ({ ids: s.id ? [s.id] : [], name: s.scriptName || t`(no name)`, off: !!s.disabled }));
@@ -3607,11 +4093,11 @@ async function turnOffByName(name) {
     };
     const exact = matching(n => n === want);
     const hits = exact.length ? exact : matching(n => n.includes(want));
-    if (!hits.length) return t`"${name}" is not in the Regex extension's list.`;
-    if (hits.length > 1) return t`"${name}" matches several scripts: ${hits.map(r => r.name).join(', ')}`;
+    if (!hits.length) return t`"${asked}" is not in the Regex extension's list.`;
+    if (hits.length > 1) return t`"${asked}" matches several scripts: ${hits.map(r => r.name).join(', ')}`;
     const [hit] = hits;
     if (hit.off) return t`Already off: ${hit.name}`;
-    const done = await scriptAction(hit, true);
+    const done = await saveScript(hit.ids, { disabled: true });
     renderPanel();
     return done ? t`Turned off: ${hit.name}` : t`"${hit.name}" is not in the Regex extension's list.`;
 }
@@ -3718,24 +4204,158 @@ async function confirmPopup(html) {
     return await callGenericPopup(html, POPUP_TYPE.CONFIRM) === 1; // POPUP_RESULT.AFFIRMATIVE
 }
 
-// ---- A character's scripts, checked when its chat opens ----
+// ---- Stress test ----
 
-const cardsChecked = new Set(); // character avatar + its patterns: told once per session
+// Whether a pattern can freeze the page, tried out. analyzeRedos() reads a pattern's shape: it marks some that never run
+// long and misses some that do. Here a worker runs each pattern, in the form it runs in (⑩'s, where there is one), on
+// attackTexts() of growing length. A run that does not come back is ended with its worker, and the page stays usable.
+const STRESS_LENS = [24, 32, 48, 100, 300, 1000, 2500, 5000];
+const STRESS_MAX = STRESS_LENS.at(-1);
+const STRESS_MS = 500; // a run over this is named (⑧'s default for a long run)
+const STRESS_BUDGET_MS = 2000; // for the runs of one pattern that do end
+const stressed = new Map(); // pattern -> its slowest run: {scripts, statKey, ms, len (0: nothing to try), head, slow}
+/** The slowest run of a table row's script: one with a macro in its pattern can have been tested in two forms. */
+const stressOf = ({ key }) => [...stressed.values()].filter(run => run.statKey === key).sort((a, b) => b.ms - a.ms)[0];
+let stressTotal = 0; // patterns the last test set out to run
+let stressing = null; // the test under way: {done, stop}
+
+/** The worker's code. */
+function stressRunner(lens, budget) {
+    globalThis.onmessage = ({ data: { source, flags, texts } }) => {
+        const re = new RegExp(source, flags);
+        const began = performance.now();
+        let slowest = { ms: 0, len: 0, head: '' };
+        let worst = texts[0]; // over the budget, the longer texts are made from this one only
+        for (const len of lens) {
+            for (const attack of texts) {
+                if (attack !== worst && performance.now() - began > budget) continue;
+                const { before, pump, after } = attack;
+                const text = before + pump.repeat(Math.max(1, Math.floor((len - before.length - after.length) / pump.length))) + after;
+                const run = { len: text.length, head: text.slice(0, 40) };
+                globalThis.postMessage({ run });
+                const t0 = performance.now();
+                text.replace(re, '');
+                const ms = performance.now() - t0;
+                if (ms > slowest.ms || !slowest.len) {
+                    slowest = { ms, ...run };
+                    worst = attack;
+                }
+            }
+        }
+        globalThis.postMessage({ slowest });
+    };
+}
+
+/** The slowest run of a pattern. job.worker serves the next pattern too, unless this one hung it. */
+function stressPattern(job, re) {
+    const texts = attackTexts(re.source, re.flags);
+    if (!texts.length) return { ms: 0, len: 0, head: '', slow: false }; // nothing in it repeats: no text can make it slow
+    job.worker ??= startWorker(stressRunner, STRESS_LENS, STRESS_BUDGET_MS);
+    return new Promise((resolve, reject) => {
+        let timer = 0;
+        const hung = (run) => {
+            job.worker.terminate();
+            job.worker = null;
+            resolve({ ms: STRESS_MS, ...run, slow: true });
+        };
+        job.worker.onerror = (e) => {
+            clearTimeout(timer);
+            reject(new Error(e.message));
+        };
+        job.worker.onmessage = ({ data: { run, slowest } }) => {
+            clearTimeout(timer);
+            if (slowest) resolve({ ...slowest, slow: slowest.ms > STRESS_MS });
+            // the second timer: after the page itself was busy, the worker's next message can be waiting behind the first
+            else timer = setTimeout(() => { timer = setTimeout(hung, 50, run); }, STRESS_MS);
+        };
+        job.worker.postMessage({ source: re.source, flags: re.flags, texts });
+    });
+}
+
+/** Tests the pattern of every script that is on, also those not allowed yet; what it found, as text. */
+async function stressTest() {
+    if (stressing) return t`A stress test is already running.`;
+    const { substituteParamsExtended } = ctx();
+    const { map } = ensureInfo();
+    const patterns = new Map(); // key -> {re, names, statKey}
+    for (const sc of readGroups().flatMap(g => g.list)) {
+        const { re, dynamic } = sc?.findRegex && !sc.disabled ? compileFind(sc, substituteParamsExtended) : {};
+        if (!re) continue;
+        const key = keyOf(re);
+        if (!patterns.has(key)) patterns.set(key, { re, names: new Set(), statKey: map.get(key)?.statKey ?? (dynamic ? '\u0004' + sc.findRegex : key) });
+        patterns.get(key).names.add(sc.scriptName || t`(no name)`);
+    }
+    if (!patterns.size) {
+        stressed.clear();
+        renderPanel();
+        return t`No script is on: there is nothing to test.`;
+    }
+    const job = stressing = { done: 0, stop: false, worker: null };
+    stressTotal = patterns.size;
+    try {
+        let boost;
+        do { // again from the start when ⑩ is switched meanwhile: the patterns run in another form then
+            ({ boost } = settings);
+            stressed.clear();
+            job.done = 0;
+            showStressProgress();
+            for (const [key, { re, names, statKey }] of patterns) {
+                if (job.stop || settings.boost !== boost) break;
+                const { eased } = analysisOf(re);
+                stressed.set(key, { scripts: [...names], statKey, ...await stressPattern(job, (boost && eased) || re) });
+                job.done++;
+                showStressProgress();
+            }
+        } while (settings.boost !== boost && !job.stop);
+    } catch (e) {
+        console.warn('[RegexPerf] the stress test failed', e);
+        stressed.clear();
+        return t`The stress test could not run: ${e.message}`;
+    } finally {
+        job.worker?.terminate();
+        stressing = null;
+        showStressProgress();
+        statsDirty = true; // the marks in the table and the chips
+        renderPanel();
+    }
+    return stressLines().join('\n');
+}
+const stressRun = (r) => (r.slow ? t`over ${STRESS_MS} ms on ${r.len} characters, starting ${JSON.stringify(r.head)}` : t`at most ${fmtMs(r.ms)} ms on texts of up to ${STRESS_MAX} characters.`);
+/** What the last stress test found, [] before one. */
+function stressLines() {
+    const all = [...stressed.values()];
+    if (!all.length || stressing) return [];
+    const slow = all.filter(r => r.slow);
+    const stopped = stressTotal > all.length ? ' ' + t`(stopped before the other ${stressTotal - all.length})` : '';
+    const slowest = all.reduce((a, b) => (b.ms > a.ms ? b : a));
+    return [
+        t`Stress test of ${all.length} patterns${stopped}, on texts of up to ${STRESS_MAX} characters made to make them backtrack: ${slow.length} took over ${STRESS_MS} ms.`,
+        ...slow.map(r => `"${r.scripts.join('", "')}": ${stressRun(r)}`),
+        ...(!slow.length && slowest.ms > 1 ? [t`Slowest: "${slowest.scripts[0]}", ${fmtMs(slowest.ms)} ms on ${slowest.len} characters.`] : []),
+    ];
+}
+
+// ---- Scripts that come with a character or a preset ----
+
+const bundlesChecked = new Set(); // whose scripts they are + their patterns: told once per session
 
 /**
- * The open character's scoped scripts, allowed or not yet: a toast names those with an exponential backtracking risk ⑩
- * does not remove (they can freeze the page on a long message) and those whose pattern does not compile (SillyTavern
- * silently skips them). Once per character and set of patterns in a session.
+ * The scripts a character card or a preset brings, allowed or not yet: a toast names those with an exponential
+ * backtracking risk ⑩ does not remove (they can freeze the page on a long message) and those whose pattern does not
+ * compile (SillyTavern silently skips them). Once per owner and set of patterns in a session.
  */
-function checkCardScripts(context) {
-    if (!settings.cardCheck || !patched || context.groupId) return;
-    const char = context.characters?.[context.characterId];
-    if (!char?.avatar) return;
-    const list = getScriptsByType(SCRIPT_TYPES.SCOPED, { allowedOnly: false }).filter(sc => sc?.findRegex && !sc.disabled);
+function checkBundledScripts(type, context = ctx()) {
+    if (!settings.cardCheck || !patched) return;
+    const scoped = type === SCRIPT_TYPES.SCOPED;
+    if (scoped && context.groupId) return;
+    const char = scoped ? context.characters?.[context.characterId] : null;
+    const owner = scoped ? char?.avatar : engine.getCurrentPresetName?.();
+    if (!owner) return;
+    const list = getScriptsByType(type, { allowedOnly: false }).filter(sc => sc?.findRegex && !sc.disabled);
     if (!list.length) return;
-    const key = char.avatar + '\u0000' + fnv1a(list.map(sc => sc.findRegex).join('\u0001'));
-    if (cardsChecked.has(key)) return;
-    cardsChecked.add(key);
+    const key = [type, owner, fnv1a(list.map(sc => sc.findRegex).join('\u0001'))].join('\u0000');
+    if (bundlesChecked.has(key)) return;
+    bundlesChecked.add(key);
     const risky = [];
     const invalid = [];
     for (const sc of list) {
@@ -3751,10 +4371,11 @@ function checkCardScripts(context) {
     if (!risky.length && !invalid.length) return;
     const found = [risky.length && t`exponential backtracking risk: ${risky.join(', ')}`, invalid.length && t`invalid pattern: ${invalid.join(', ')}`].filter(Boolean);
     const notes = [
-        !getScriptsByType(SCRIPT_TYPES.SCOPED, { allowedOnly: true }).length && t`Not allowed yet.`,
-        risky.length && !settings.breaker && t`To keep such a script from freezing the page: ⑧ circuit breaker`,
+        !getScriptsByType(type, { allowedOnly: true }).length && t`Not allowed yet.`,
+        risky.length > 0 && settings.freezeGuard && t`Should one freeze the page, it is off when you load the page again (⑪).`,
     ].filter(Boolean);
-    toastr.warning([t`Scripts of ${char.name}: ${found.join('; ')}.`, ...notes].join(' '), 'Regex Perf Kit', { timeOut: 12000 });
+    const said = scoped ? t`Scripts of ${char.name}: ${found.join('; ')}.` : t`Scripts of the preset "${owner}": ${found.join('; ')}.`;
+    toastr.warning([said, ...notes].join(' '), 'Regex Perf Kit', { timeOut: 12000 });
 }
 
 // ---- What is on screen ----
@@ -3813,11 +4434,12 @@ function refreshChips() {
 const forgetChipEdits = () => { for (const box of listBoxes()) box[LIST_WATCH]?.takeRecords(); };
 /** The chip after a script's name: total ms, share of all regex time, and the marks of the table. */
 function chipText(r, total) {
-    const parts = [`${fmtMs(r.totalMs)} ms`];
+    const parts = r.calls ? [`${fmtMs(r.totalMs)} ms`] : [];
     if (total > 0 && r.calls) parts.push(`${Math.round(r.totalMs / total * 100)}%`);
     if (ineffective(r)) parts.push('∅');
     if (r.redos.severity === 'exp') parts.push('(a+)+');
     if (r.redos.severity === 'poly') parts.push('a*a*');
+    if (stressOf(r)?.slow) parts.push('stress');
     if (r.maxMs > SPIKE_MS) parts.push('⚡');
     if (conflictsOf(r).length) parts.push('⇅');
     if (r.fused > 0) parts.push('fuse');
@@ -3837,7 +4459,8 @@ function updateListBadges() {
             const name = row.querySelector('.regex_script_name');
             const stat = statById.get(row.id);
             let chip = row.querySelector('.rpk-chip');
-            if (!name || !stat || !active(stat) || !isLive(stat)) { // an edited pattern has no cost of its own until it runs
+            const text = name && stat && active(stat) && isLive(stat) ? chipText(stat, total) : ''; // an edited pattern has no cost of its own until it runs
+            if (!text) { // nothing timed and nothing to warn about (its messages came from the caches, say)
                 chip?.remove();
                 continue;
             }
@@ -3846,7 +4469,6 @@ function updateListBadges() {
                 chip.className = 'rpk-chip';
                 name.after(chip);
             }
-            const text = chipText(stat, total);
             if (chip.textContent !== text) chip.textContent = text;
             const title = [text, ...warnings(stat)].join('\n'); // a narrow list cuts the chip
             if (chip.title !== title) chip.title = title;
@@ -3862,6 +4484,13 @@ const CACHES_OFF = { profiler: false, memo: false, htmlMemo: false, persist: fal
 // Formatting time between two yields to the page: a fixed count of messages made a long task of every few heavy
 // messages, and yielded more often than needed (each yield costs a timer turn without scheduler.yield()) for light ones.
 const MEASURE_SLICE_MS = 12;
+// What scheduler.yield() resumes goes before the page's timers, network answers and a chat being opened: every few yields
+// are a plain task, which waits its turn.
+const TASK_EVERY = 4;
+// A row's stopwatch renders each message with and without the script one after the other, this often (fewer rounds in a
+// chat that takes longer than the limit), and counts the fastest of each: what else slows a render falls on both sides.
+const ROW_ROUNDS = 3;
+const ROW_LIMIT_MS = 5000;
 let measureBusy = false; // a measurement is running or about to start: one at a time, whichever control asked
 let measurePass = false; // a measurement is formatting a message: ⑤ and ⑨ serve it but store nothing
 const BUSY = Symbol('busy'); // measureAlone(): another measurement is under way
@@ -3873,8 +4502,8 @@ let measureDone = 0; // the running measurement's progress, 0 to 1
 
 /**
  * Re-renders every message of the current chat as SillyTavern displays it, first with the features off, then with the
- * user's settings, and returns both times. With a stat, both passes run with the caches off and the second without
- * that pattern: {with, without}. Yields every MEASURE_SLICE_MS of formatting; the features are off through cfg only
+ * user's settings, and returns both times. With a stat, each message is rendered with and without that pattern, the
+ * caches off: {with, without}. Yields every MEASURE_SLICE_MS of formatting; the features are off through cfg only
  * while a message is formatted, so renders in between get the user's settings, and the stats are restored afterwards.
  * CANCELLED or CHANGED when it was stopped, null for an empty chat.
  */
@@ -3883,45 +4512,72 @@ async function measureChat(without = null) {
     if (!chat?.length || typeof messageFormatting !== 'function') return null;
     const count = chat.length;
     const changes = chatChanges;
-    const pause = () => globalThis.scheduler?.yield?.() ?? new Promise(resolve => setTimeout(resolve, 0));
+    let slice = performance.now();
+    let pauses = 0;
+    /** Lets the page go on after MEASURE_SLICE_MS of formatting. */
+    const breathe = async () => {
+        if (performance.now() - slice < MEASURE_SLICE_MS) return;
+        showMeasureProgress();
+        const soon = ++pauses % TASK_EVERY ? globalThis.scheduler?.yield?.() : null;
+        await (soon ?? new Promise(resolve => setTimeout(resolve, 0)));
+        slice = performance.now();
+    };
+    const check = () => {
+        if (measureStop) throw CANCELLED;
+        if (chatChanges !== changes || chat.length !== count) throw CHANGED;
+    };
     const over = (changes) => Object.assign(Object.create(settings), changes);
+    /** Formats message i as SillyTavern shows it, without the pattern skip: {ms, len}. */
+    const renderOne = (i, skip, config) => {
+        const m = chat[i];
+        const text = m?.extra?.display_text ?? m?.mes; // what SillyTavern shows (a translation, say)
+        cfg = config;
+        skipStat = skip;
+        measurePass = true;
+        const t1 = performance.now();
+        try {
+            if (text) messageFormatting(text, m.name, m.is_system, m.is_user, i);
+            if (m?.extra?.reasoning) messageFormatting(m.extra.reasoning, '', false, false, i, {}, true);
+        } finally {
+            cfg = settings;
+            skipStat = null;
+            measurePass = false;
+        }
+        return { ms: performance.now() - t1, len: (text?.length ?? 0) + (m?.extra?.reasoning?.length ?? 0) };
+    };
     const stageSnap = () => [pipe.regexMs, pipe.markdownMs, pipe.sanitizeMs, pipe.htmlHitMs, pipe.htmlHits, pipe.hookMs];
-    const render = async (pass, times, skip, config) => { // pass 0 or 1; times: receives per-message {i, len, ms}
+    const render = async (pass, times, config) => { // pass 0 or 1; times: receives per-message {i, len, ms}
         let total = 0;
         const before = stageSnap();
         let over16 = 0; // messages over a frame on their own
-        let slice = performance.now();
         for (let i = 0; i < count; i++) {
-            if (measureStop) throw CANCELLED;
-            if (chatChanges !== changes || chat.length !== count) throw CHANGED;
+            check();
             measureDone = (pass + i / count) / 2;
-            const m = chat[i];
-            const text = m?.extra?.display_text ?? m?.mes; // what SillyTavern shows (a translation, say)
-            cfg = config;
-            skipStat = skip;
-            measurePass = true;
-            const t1 = performance.now();
-            try {
-                if (text) messageFormatting(text, m.name, m.is_system, m.is_user, i);
-                if (m?.extra?.reasoning) messageFormatting(m.extra.reasoning, '', false, false, i, {}, true);
-            } finally {
-                cfg = settings;
-                skipStat = null;
-                measurePass = false;
-            }
-            const ms = performance.now() - t1;
+            const { ms, len } = renderOne(i, null, config);
             total += ms;
             if (ms > FRAME_BUDGET_MS) over16++;
-            if (times) times.push({ i, len: (text?.length ?? 0) + (m?.extra?.reasoning?.length ?? 0), ms });
-            if (performance.now() - slice >= MEASURE_SLICE_MS) {
-                showMeasureProgress();
-                await pause();
-                slice = performance.now();
-            }
+            times?.push({ i, len, ms });
+            await breathe();
         }
         const after = stageSnap();
         const [regex, markdown, sanitize, hitMs, hits, hook] = after.map((v, k) => v - before[k]);
         return { total, over16, stages: hooksAvailable ? { regex, markdown, sanitize, hitMs, hits, hook } : null };
+    };
+    const compare = async (config) => { // the chat's time with every script, and without the one
+        const best = [new Float64Array(count).fill(Infinity), new Float64Array(count).fill(Infinity)];
+        const start = performance.now();
+        for (let round = 0; round < ROW_ROUNDS && (!round || performance.now() - start < ROW_LIMIT_MS); round++) {
+            for (let i = 0; i < count; i++) {
+                check();
+                measureDone = (round + i / count) / ROW_ROUNDS;
+                for (let k = 0; k < 2; k++) {
+                    const side = (k + i + round) % 2; // in turns first
+                    best[side][i] = Math.min(best[side][i], renderOne(i, side ? without : null, config).ms);
+                }
+                await breathe();
+            }
+        }
+        return best.map(list => ({ total: list.reduce((sum, ms) => sum + ms, 0) }));
     };
     const saved = new Map([...stats].map(([k, stat]) => [k, COUNTERS.map(c => (Array.isArray(stat[c]) ? [...stat[c]] : stat[c]))]));
     const zero = (c) => (c === 'spikes' ? [] : c === 'spike' ? null : 0); // a stat first seen during the measurement
@@ -3938,8 +4594,12 @@ async function measureChat(without = null) {
     if (measureSpans.length > MEASURE_SPANS_KEPT) measureSpans.shift();
     let stopped = null;
     try {
-        first = await render(0, without ? null : times, null, over(without ? CACHES_OFF : FEATURES_OFF));
-        second = await render(1, null, without, over(without ? CACHES_OFF : { profiler: false, adaptive: false }));
+        if (without) {
+            [first, second] = await compare(over(CACHES_OFF));
+        } else {
+            first = await render(0, times, over(FEATURES_OFF));
+            second = await render(1, null, over({ profiler: false, adaptive: false }));
+        }
     } catch (e) {
         if (e !== CANCELLED && e !== CHANGED) throw e;
         stopped = e;
@@ -4139,7 +4799,7 @@ const settingsHtml = () => `
         ${feature('rpk_prefilter', t`② Skip runs that cannot match (literal prefilter)`, t`If the message does not even contain the fixed text a script looks for (such as &lt;/status&gt;), the regex is not run. The result is exactly the same.`)}
         <div class="rpk-feature-group">
         ${feature('rpk_memo', t`③ Reuse results (memory cache)`, t`When the same script runs on the same message again (swipes, re-renders, reloads), the previous result is reused. Scripts and text with {{macros}} are left out automatically.`)}
-        ${feature('rpk_memoStatic', t`Also cache scripts that use {{user}}, {{char}}, {{persona}} or {{group}}`, t`These macros keep their value while a message is rendered or a reply's prompt is built, so the result is cached per name set and computed again after a rename or a persona change. Other macros still exclude a script. Display renders need the MessageFormatter hooks, like ⑤; a trim string with one of these macros is cached in display renders only.`, { sub: true })}
+        ${feature('rpk_memoStatic', t`Also cache scripts that use {{user}}, {{char}}, {{persona}} or {{group}}`, t`These macros keep their value while a message is rendered or a reply's prompt is built, so the result is cached per name set and computed again after a rename or a persona change. Other macros still exclude a script. A trim string with one of these macros is cached in display renders only, which needs the MessageFormatter hooks, like ⑤.`, { sub: true })}
         ${feature('rpk_memoPostHoc', t`Also cache messages that show macro syntax`, t`A message with {{ outside the matched text (a code sample, for instance) is cached when no match itself contained macro syntax.`, { sub: true })}
         </div>
         <div class="rpk-feature-group">
@@ -4161,6 +4821,7 @@ const settingsHtml = () => `
         ${feature('rpk_sanitizeMemo', t`Also reuse the sanitized HTML`, t`SillyTavern sanitizes (DOMPurify) every message it shows, a stored one too, and that is most of what a reused render still costs. The sanitized HTML is kept with ⑨'s (and saved with ⑤'s) under a key of what it depends on: the input, the sanitizer's version, hooks and settings, and whether external media is allowed for the open character or group. The first results of a session and 1 in 64 after are compared with the sanitizer's own; one difference turns this off for the session, with a console warning.`, { sub: true })}
         </div>
         ${feature('rpk_boost', t`⑩ Run slow patterns in a faster way`, t`Two shapes of pattern cost far more than they need to. One that begins with "anything" ([\\s\\S]*&lt;/think&gt;) is tried again from every character after its last possible match: the run stops there. One that repeats a choice between characters (.|\\s)* can freeze the page: it runs as one character class. The result is exactly the same.`)}
+        ${feature('rpk_freezeGuard', t`⑪ Keep a script that froze the page off (freeze guard)`, t`A pattern that backtracks without end freezes the page every time its chat opens, before it can be turned off. Runs of risky scripts are watched from a worker: when one has not come back after 3 s and the page is closed, the script is off from the next load on, until you turn it back on (in the toast or the table) or edit its pattern. The script itself is never changed.`)}
       </div>
       <div class="rpk-note" id="rpk_persist_note"></div>
       <div class="rpk-note" id="rpk_usage"></div>
@@ -4184,12 +4845,13 @@ const settingsHtml = () => `
           ${limit('autoMeasure', t`Measure automatically when a chat opens`, t`Runs "Measure on this chat" once after a chat opens.`, 'checkbox')}
           ${limit('lint', t`Lint the scripts`, t`Missing g, group references the pattern cannot fill, double escapes, browser support, duplicate patterns. Shown under Lint; a fix is applied only when you confirm it.`, 'checkbox')}
           ${limit('listBadges', t`Show each script's cost in the Regex extension's list`, t`A chip after the script name: total ms, share of all regex time, and the marks of the table.`, 'checkbox')}
-          ${limit('cardCheck', t`Check a character's scripts when its chat opens`, t`A toast names the character's scripts with an exponential backtracking risk ⑩ does not remove, and patterns that do not compile, once per character and session, also before they are allowed.`, 'checkbox')}
+          ${limit('cardCheck', t`Check the scripts a character or a preset brings`, t`When a chat opens or another preset is selected, a toast names those of its scripts with an exponential backtracking risk ⑩ does not remove, and patterns that do not compile: once per character or preset in a session, also before they are allowed.`, 'checkbox')}
         </div>
       </details>
 
       <div class="rpk-buttons">
         <div class="menu_button" id="rpk_measure" title="${esc(t`Re-renders this chat twice, with the features off and on, and shows the real difference. Runs in small steps, so the page stays usable.`)}">${t`Measure on this chat`}</div>
+        <div class="menu_button" id="rpk_stress" title="${esc(t`Runs the pattern of every script that is on in the background, on texts of up to ${STRESS_MAX} characters made to make it backtrack, and names those that take over ${STRESS_MS} ms: they can freeze the page on some message. The page stays usable.`)}">${t`Stress-test patterns`}</div>
         <div class="menu_button" id="rpk_copy">${t`Copy report`}</div>
         <div class="menu_button rpk-minor" id="rpk_copy_json" title="${esc(t`Copy the report as JSON`)}">JSON</div>
         <div class="menu_button rpk-minor" id="rpk_copy_csv" title="${esc(t`Copy the table as CSV`)}">CSV</div>
@@ -4199,6 +4861,7 @@ const settingsHtml = () => `
         <div class="menu_button" id="rpk_reset_settings" title="${esc(t`Turns every feature and limit back to its default.`)}">${t`Reset settings`}</div>
       </div>
       <div class="rpk-note rpk-measured" id="rpk_measure_result"></div>
+      <div class="rpk-note rpk-measured" id="rpk_stress_result"></div>
 
       <div class="rpk-table-head">
         <h4 class="rpk-section">${t`Per-script measurements (slowest first)`}</h4>
@@ -4221,7 +4884,7 @@ const settingsHtml = () => `
           <li>${t`Rows are sorted by total time. A highlighted row takes half or more of all regex time: fixing or turning it off helps the most.`}</li>
           <li>${t`<b>Runs</b> are real regex executions; <b>Skips</b> and <b>Hits</b> are runs avoided by ② and ③. A script with 0 runs and many skips never had to run at all.`}</li>
           <li>${t`<b>Replacer</b> is the part of Total ms spent in the replacement; if it is large, the replacement (macros) is slow, not the pattern.`}</li>
-          <li>${t`Marks after a name: <code>(a+)+</code> exponential backtracking (a nested quantifier or an alternation whose branches overlap; hover for the reason and a rewrite), <code>a*a*</code> polynomial backtracking (adjacent overlapping quantifiers), <code>⚡</code> one run over ${SPIKE_MS} ms, <code>∅</code> ran ${INEFFECTIVE_RUNS}+ times without ever matching, <code>⇅</code> an earlier script removes what this one looks for (order conflict), <code>fuse</code> long inputs skipped by ⑦, <code>off</code> turned off by ⑧ (click to turn it back on).`}</li>
+          <li>${t`Marks after a name: <code>(a+)+</code> exponential backtracking (a nested quantifier or an alternation whose branches overlap; hover for the reason and a rewrite), <code>a*a*</code> polynomial backtracking (adjacent overlapping quantifiers), <code>⚡</code> one run over ${SPIKE_MS} ms, <code>∅</code> ran ${INEFFECTIVE_RUNS}+ times without ever matching, <code>⇅</code> an earlier script removes what this one looks for (order conflict), <code>stress</code> over ${STRESS_MS} ms in the stress test, <code>fuse</code> long inputs skipped by ⑦, <code>off</code> turned off by ⑧ or ⑪ (click to turn it back on).`}</li>
           <li>${t`Click a row to open the script in the Regex extension; the stopwatch re-renders this chat without the script and shows the time it costs, the power icon turns it off.`}</li>
           <li>${t`Click a mark to read what it means; on a touch screen, a column title too.`}</li>
         </ul>
@@ -4269,7 +4932,7 @@ const editIcon = () => ' ' + icon('rpk-edit fa-solid fa-pencil', t`Open in the R
 /** The display pipeline as a stacked bar; empty until something was timed. */
 function pipeBarHtml(p) {
     if (!p.available || !p.full || p.totalMs <= 0) return '';
-    const seg = (cls, pct, ms, label) => `<span class="rpk-pipe-seg rpk-pipe-${cls}" style="width:${pct}%" title="${esc(`${label}: ${fmtMs(ms)} ms (${pct}%)`)}" data-k="pipe-${cls}" data-pct="${pct}">${pct >= 12 ? `${esc(label)} ${pct}%` : ''}</span>`;
+    const seg = (cls, pct, ms, label) => `<span class="rpk-pipe-seg rpk-pipe-${cls}" style="width:${pct}%" title="${esc(`${label}: ${fmtMs(ms)} ms (${pct}%)`)}" data-k="pipe-${cls}" data-pct="${pct}">${pct >= 12 ? `${pct}% ${esc(label)}` : ''}</span>`;
     return `<div class="rpk-pipe-bar">${seg('regex', p.regexPct, p.regexMs, t`regex`)}${seg('markdown', p.markdownPct, p.markdownMs, t`markdown`)}${seg('sanitize', p.sanitizePct, p.sanitizeMs, t`sanitize`)}${seg('hook', p.hookPct, p.hookMs, t`cache lookups`)}</div>`
         + `<div class="rpk-pipe-legend rpk-dim">${esc(t`One display render: ${fmtMs(p.avgPassMs)} ms on average; the regex stage (what ②③④⑥ can save) is ${p.regexPct}% of it.`)}</div>`;
 }
@@ -4294,6 +4957,11 @@ function showMeasureProgress() {
     if (!ui) return;
     setContent(ui.measureButton, !measureBusy ? t`Measure on this chat` : measureStop ? t`Cancelling...` : t`Measuring ${Math.floor(measureDone * 100)}% (click to cancel)`, 'textContent');
     renderHeadStatus();
+}
+
+/** The stress test button's face: its label, or the progress (a click then stops the test). */
+function showStressProgress() {
+    if (ui) setContent(ui.stressButton, stressing ? t`Testing ${stressing.done + 1} of ${stressTotal} (click to stop)` : t`Stress-test patterns`, 'textContent');
 }
 
 function renderPanel() {
@@ -4325,8 +4993,9 @@ function drawPanel() {
         if (s.boosted) lines.push(dim(boostText(s.boosted)));
         if (s.prep) lines.push(dim(esc(prepText(s.prep)) + '.'));
     }
-    if (s.pipe.available && s.pipe.full) {
-        lines.push(dim(esc(pipeText(s.pipe)) + '.') + (s.pipe.htmlHits ? ` ${esc(htmlText(s.pipe))}.` : '') + (s.pipe.paragraph.passes ? ' ' + dim(esc(paraText(s.pipe)) + '.') : ''));
+    if (s.pipe.available && s.pipe.passes) {
+        const { full, htmlHits, paragraph } = s.pipe;
+        lines.push([full && dim(esc(pipeText(s.pipe)) + '.'), htmlHits && `${esc(htmlText(s.pipe))}.`, paragraph.passes && dim(esc(paraText(s.pipe)) + '.')].filter(Boolean).join(' '));
         if (s.pipe.light) lines.push(dim(t`The regex stage is under 2% of the renders here: ②③④ have little to save, so the profiler times 1 run in 64. What helps more is under "What SillyTavern's own settings can do".`));
     }
     const felt = feelText(s.feel);
@@ -4337,7 +5006,9 @@ function drawPanel() {
         lines.push(t`Slowest: <b>${esc(s.top.name)}</b>, ${s.topShare.toFixed(0)}% of the time.` + (s.topShare >= 50 ? ' ' + t`Turning it off or fixing it helps the most.` : ''));
     }
     for (const c of conflicts.values()) {
-        lines.push(t`Order conflict: <b>${esc(c.earlier.name)}</b> runs first and removes what <b>${esc(c.later.name)}</b> looks for (${c.count} times). Swap them or merge them.`);
+        lines.push(c.confirmed
+            ? t`Order conflict: <b>${esc(c.earlier.name)}</b> runs first and removes what <b>${esc(c.later.name)}</b> looks for (${c.count} times). Swap them or merge them.`
+            : t`Possible order conflict: <b>${esc(c.earlier.name)}</b> runs first and removes text <b>${esc(c.later.name)}</b> needs (${c.count} times). Match not verified: a long input, or a pattern too costly to run again.`);
     }
     if (s.ineffective.length) {
         lines.push(t`Never matched in ${INEFFECTIVE_RUNS}+ runs: <b>${esc(s.ineffective.join(', '))}</b>. Consider turning them off.`);
@@ -4371,11 +5042,12 @@ function drawPanel() {
     }
 
     setContent(ui.note, !hooksAvailable
-        ? t`⑤, the compromise mode and the name-macro options of ③ and ⑥ need a SillyTavern with the MessageFormatter hooks.`
+        ? t`⑤, ⑨, the compromise mode and paragraph cache of ④ and the adaptive option of ① need a SillyTavern with the MessageFormatter hooks.`
         : settings.persist && persistDbFailed ? t`⑤: IndexedDB is not available in this browser: results are kept only while the chat is open.`
             : settings.persist ? t`⑤ is on: display results are saved in the browser (IndexedDB) and served when the chat opens again. Changing a script invalidates them automatically.` : '', 'textContent');
     setContent(ui.usage, s.usage, 'textContent');
     setContent(ui.measure, measured ? `<p>${esc(measureText(measured))}</p><p class="rpk-dim">${esc(slowestText(measured))}</p>` + measureVerdict(measured).map(l => `<p class="rpk-verdict">${esc(l)}</p>`).join('') : '');
+    setContent(ui.stress, stressLines().map(l => `<p>${esc(l)}</p>`).join(''));
 
     const lint = lintRows();
     ui.lint = lint;
@@ -4397,7 +5069,7 @@ function renderRows(s, ranks) {
             + (r.spike ? ' ' + icon('rpk-repro fa-solid fa-copy', t`Copy a repro of the newest spike (pattern, input length and head) for a bug report`) : '')
             + (r.ids.length ? editIcon() + (isLive(r) ? ' ' + icon('rpk-off fa-solid fa-power-off', t`Turn this script off`) : '') : '');
         return `<tr class="${cls}${r.ids.length ? ' rpk-script' : ''}${isLive(r) ? '' : ' rpk-past'}" title="${esc(isLive(r) ? r.src : t`${r.src} (not in use now: turned off, edited or removed)`)}" data-i="${i}">
-          ${td('rank', ranks.get(r))}${td('name', esc(r.name) + warnings(r, true).join(''))}
+          ${td('rank', ranks.get(r))}${td('name', `<div class="rpk-name"><span>${esc(r.name)}</span><span class="rpk-badges">${warnings(r, true).join('')}</span></div>`)}
           ${td('runs', r.calls)}${td('total', fmtMs(r.totalMs))}${td('avg', fmtMs(avgMs(r)))}${td('max', fmtMs(r.maxMs))}
           ${td('repl', fmtMs(r.replMs))}${td('matched', r.matched)}${td('changed', r.changed)}
           ${td('skips', r.skipped)}${td('hits', r.hits)}${td('lit', lit ? esc(lit) : dim(t`none`), 'rpk-lit', litTitle(r, lit))}
@@ -4464,7 +5136,7 @@ function keepFocus(draw) {
 function bindUi() {
     const root = document.getElementById('regex_perf_kit');
     const find = (sel) => root.querySelector(sel);
-    ui = { root, headStatus: find('#rpk_head_status'), measureButton: find('#rpk_measure'), more: find('#rpk_table_more'), summary: find('#rpk_summary'), pipe: find('#rpk_pipe'), thead: find('#rpk_table thead'), tbody: find('#rpk_table tbody'), note: find('#rpk_persist_note'), usage: find('#rpk_usage'), measure: find('#rpk_measure_result'), lintList: find('#rpk_lint_list'), lintCount: find('#rpk_lint_count'), rows: [], lint: [] };
+    ui = { root, headStatus: find('#rpk_head_status'), measureButton: find('#rpk_measure'), more: find('#rpk_table_more'), summary: find('#rpk_summary'), pipe: find('#rpk_pipe'), thead: find('#rpk_table thead'), tbody: find('#rpk_table tbody'), note: find('#rpk_persist_note'), usage: find('#rpk_usage'), measure: find('#rpk_measure_result'), stressButton: find('#rpk_stress'), stress: find('#rpk_stress_result'), lintList: find('#rpk_lint_list'), lintCount: find('#rpk_lint_count'), rows: [], lint: [] };
 
     /** Shows the current settings in the checkboxes and number fields (at start and after a reset). */
     const syncControls = () => {
@@ -4497,15 +5169,17 @@ function bindUi() {
         const on = !!settings[key];
         if ((key === 'memo' && !on) || key === 'memoHashKeys') clearMemo(); // entries keyed the other way are useless
         if (key === 'htmlMemo' && !on) htmlMemo.clear();
-        if (key === 'breaker' && !on) { // off: nothing stays skipped
-            const tripped = [...stats.values()].filter(s => s.tripped);
+        if (key === 'freezeGuard') watchFreezes();
+        if (key === 'boost' && !stressing) stressed.clear(); // it tested the patterns in the other form
+        if ((key === 'breaker' || key === 'freezeGuard') && !on) { // off: nothing it turned off stays skipped
+            const tripped = [...stats.values()].filter(s => s.tripped && !!s.froze === (key === 'freezeGuard'));
             tripped.forEach(untrip);
             if (tripped.length) printChat();
         }
         if (key === 'frameStats' && !on) resetFeel(); // off: the figures leave the summary
         if (key === 'listBadges') updateListBadges(); // off: the chips leave at once, not at the list's next rebuild
         if (key === 'memoMaxEntries' || key === 'memoMaxMB') trimMemo();
-        if (key === 'htmlMemoMaxEntries' || key === 'htmlMemoMaxMB') htmlMemo.trim(settings.htmlMemoMaxEntries, settings.htmlMemoMaxMB * MB);
+        if (key === 'htmlMemoMaxEntries' || key === 'htmlMemoMaxMB') trimHtml();
         if (key === 'persist') loadPersisted();
         if (key === 'persistDbMaxMB' && hooksAvailable && !persistFlushTimer) persistFlushTimer = setTimeout(flushPersisted, 0); // evicts beyond the new limit
     };
@@ -4590,6 +5264,10 @@ function bindUi() {
         }
         measuring(measureNow);
     });
+    ui.stressButton.addEventListener('click', () => {
+        if (stressing) stressing.stop = true;
+        else stressTest().then((text) => { if (!stressed.size) toastr.info(text, 'Regex Perf Kit'); }); // nothing to test: the panel shows no result
+    });
     ui.thead.addEventListener('click', (e) => {
         const th = e.target.closest('th');
         const col = th?.dataset.col;
@@ -4643,7 +5321,7 @@ function bindUi() {
         }
         if (e.target.closest('.rpk-fix')) {
             once('fix', async () => {
-                const ok = await confirmPopup(`<p>${esc(t`Change the pattern of "${row.info.name}"?`)}</p><pre class="rpk-report">${esc(String(row.info.find ?? ''))}</pre><p>→</p><pre class="rpk-report">${esc(row.fix.patch.findRegex)}</pre>`);
+                const ok = await confirmPopup(`<p>${esc(t`Change the pattern of "${row.info.name}"?`)}</p><pre class="rpk-report rpk-wrap">${esc(String(row.info.find ?? ''))}</pre><p>→</p><pre class="rpk-report rpk-wrap">${esc(row.fix.patch.findRegex)}</pre>`);
                 if (!ok) return;
                 if (await saveScript(row.info.ids, row.fix.patch)) toastr.success(t`Saved: ${row.info.name}`);
                 renderPanel();
@@ -4749,7 +5427,7 @@ function copyBySelection(value) {
     }
 }
 
-const SLASH_USAGE = `reset | text | json | csv | measure | off <${t`script name`}>`;
+const SLASH_USAGE = `reset | text | json | csv | measure | stress | off <${t`script name`}>`;
 function registerSlash() {
     const { SlashCommandParser, SlashCommand, SlashCommandArgument, ARGUMENT_TYPE, callGenericPopup, POPUP_TYPE } = ctx();
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
@@ -4775,6 +5453,7 @@ function registerSlash() {
                 const m = await measureAlone(measureNow);
                 return isResult(m) ? told(measureText(m)) : told(measureNote(m), 'warning');
             }
+            if (arg === 'stress') return told(await stressTest());
             if (arg && arg !== 'text') return told(t`Unknown argument "${verb}". Use: ${SLASH_USAGE}`, 'warning');
             const text = buildReportText();
             if (arg !== 'text') {
@@ -4789,7 +5468,7 @@ function registerSlash() {
                 isRequired: false,
             }),
         ],
-        helpString: t`<div>Shows the Regex Perf Kit report in a popup. <code>/regexperf reset</code> resets the stats, <code>/regexperf text</code> returns it as text, <code>/regexperf json</code> and <code>/regexperf csv</code> as data, <code>/regexperf measure</code> re-renders this chat with the features off and on, <code>/regexperf off &lt;script name&gt;</code> turns a script off.</div>`,
+        helpString: t`<div>Shows the Regex Perf Kit report in a popup. <code>/regexperf reset</code> resets the stats, <code>/regexperf text</code> returns it as text, <code>/regexperf json</code> and <code>/regexperf csv</code> as data, <code>/regexperf measure</code> re-renders this chat with the features off and on, <code>/regexperf stress</code> looks for patterns that can freeze the page, <code>/regexperf off &lt;script name&gt;</code> turns a script off.</div>`,
     }));
 }
 
@@ -4843,6 +5522,13 @@ function rerenderSkipped() {
     }, 0);
 }
 observeLongTasks();
+watchFreezes();
+function tryCheckScripts(type, context) {
+    try {
+        checkBundledScripts(type, context);
+    } catch (e) { console.warn('[RegexPerf] checking the scripts of the character or preset failed', e); }
+}
+eventSource.on(event_types.PRESET_CHANGED, () => tryCheckScripts(SCRIPT_TYPES.PRESET));
 let loadHintShown = false; // once per session
 let chatOpen = null; // the chat (⑤'s key) of the last CHAT_CHANGED: SillyTavern sends it again when it reloads a chat
 eventSource.on(event_types.CHAT_CHANGED, () => {
@@ -4853,11 +5539,7 @@ eventSource.on(event_types.CHAT_CHANGED, () => {
     const chatKey = persistChatKeyNow(context);
     const opened = chatKey !== chatOpen; // another chat, not the same one printed again (a script toggled, edited)
     chatOpen = chatKey;
-    if (opened) {
-        try {
-            checkCardScripts(context);
-        } catch (e) { console.warn('[RegexPerf] checking the character\'s scripts failed', e); }
-    }
+    if (opened) for (const type of [SCRIPT_TYPES.SCOPED, SCRIPT_TYPES.PRESET]) tryCheckScripts(type, context);
     if (chatKey !== measuredChat) { // "This chat" must not show another chat's figures
         measured = null;
         rowMeasures.clear();
@@ -4899,10 +5581,11 @@ eventSource.on(event_types.CHAT_RENAMED, ({ avatarId, groupId, oldFileName, newF
 eventSource.on(event_types.CHARACTER_RENAMED, (oldAvatar, newAvatar) => {
     if (oldAvatar && oldAvatar !== newAvatar) forgetChats((key) => key.startsWith(`c:${oldAvatar}:`));
 });
+if (event_types.ITEMIZED_PROMPTS_LOADED) eventSource.on(event_types.ITEMIZED_PROMPTS_LOADED, readBeforePrint);
+// not at APP_READY: "Auto-load Last Chat" prints its chat before
+try { installPersistHooks(); } catch (e) { console.warn('[RegexPerf] persist hooks failed', e); }
+if (hooksAvailable && settings.persist) openPersistDb();
 eventSource.on(event_types.APP_READY, () => {
-    try { installPersistHooks(); } catch (e) { console.warn('[RegexPerf] persist hooks failed', e); }
-    loadPersisted(); // a chat may be open already
-    watchChatClear();
     try {
         const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
         if (container) {

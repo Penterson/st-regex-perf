@@ -148,12 +148,12 @@ test('shared literal check: one scan per literal per input across scripts; displ
     for (const v of ['none', 'baseline', 'current']) assert.deepEqual(save[v].out, want, v);
     assert.deepEqual(save.none.perRender, [0, 0, 0], 'plain SillyTavern scans nothing');
     assert.deepEqual(save.baseline.perRender, [5, 5, 5], 'baseline: every script scans on every render');
-    assert.deepEqual(save.current.perRender, [4, 4, 4], 'save path: each of the three literals once per render ("<a>" is shared), plus the order-conflict check of "<b>" on the input A2 changed');
+    assert.deepEqual(save.current.perRender, [5, 5, 5], 'save path: each of the three literals once per render ("<a>" is shared), plus the order-conflict checks of "<b>" and "<d>" on the input A2 changed');
     const display = await each('litMemo', { display: true }, { variants: ['baseline', 'current'] });
     for (const v of ['baseline', 'current']) assert.deepEqual(display[v].out, want, v);
     assert.deepEqual(display.baseline.perRender, [5, 5, 5]);
-    assert.deepEqual(display.current.scans, { '<a>': 1, '<b>': 2, '<d>': 1 }, 'display path: each literal once ("<b>" also on the input A2 changed, for the order-conflict check)');
-    assert.deepEqual(display.current.perRender, [4, 0, 0], 're-renders scan nothing');
+    assert.deepEqual(display.current.scans, { '<a>': 1, '<b>': 2, '<d>': 2 }, 'display path: each literal once ("<b>" and "<d>" also on the input A2 changed, for the order-conflict check)');
+    assert.deepEqual(display.current.perRender, [5, 0, 0], 're-renders scan nothing');
 });
 
 test('item 6: the memo has a memory budget with LRU eviction', async ({ each }) => {
@@ -193,7 +193,7 @@ test('extra: ⑤ persisted display output refreshes when the message depth or a 
 
 // Words the Korean UI keeps in English: product and SillyTavern setting names, slash command verbs, data formats,
 // units, the test's script names.
-const EN_ALLOWED = /Regex Perf Kit(?: report)?|SillyTavern|MessageFormatter|IndexedDB|staging|regexperf|reset|text|json|csv|measure|\boff\b|JSON|CSV|Status card|Greedy|Nobody|Digits|status|nothing-here|\bms\b|\bMB\b|\bKB\b|\bST\b|{{(?:user|char|persona|group)}}|\bfuse\b|\bHTML\b|PerformanceObserver|think|dotAll|Chromium|regex|markdown|sanitize/g;
+const EN_ALLOWED = /Regex Perf Kit(?: report)?|SillyTavern|MessageFormatter|IndexedDB|staging|regexperf|reset|text|json|csv|measure|stress|\boff\b|JSON|CSV|Status card|Greedy|Nobody|Digits|status|nothing-here|\bms\b|\bMB\b|\bKB\b|\bST\b|{{(?:user|char|persona|group)}}|\bfuse\b|\bHTML\b|PerformanceObserver|think|dotAll|Chromium|regex|markdown|sanitize/g;
 
 /** What the Korean panel must say (the plain-language wording of the panel redesign), as shown on screen. */
 const KO_PANEL = [
@@ -214,6 +214,7 @@ test('item 17: Korean locale shows the plain-language panel in Korean; nothing i
     assert.match(r.current.report, /절약 추정: (?:≈[\d.]+ ms \(건너뛴 \d+회 × 스크립트별 평균 실행 시간\)|아직 계산할 수 없음 \(측정된 실행 없음\))/);
     assert.match(r.current.report, /^순위 \| 스크립트 \| 실행 \| /m);
     for (const toast of ['측정값 초기화 완료.']) assert.ok(r.current.toasts.includes(toast), `toast "${toast}"`);
+    assert.match(r.current.help, /\/regexperf stress/);
     const leftover = (all + '\n' + r.current.report + '\n' + r.current.help.replace(/<[^>]+>/g, ' ')).replace(EN_ALLOWED, '').match(/[A-Za-z]{3,}/g);
     assert.equal(leftover, null, 'untranslated English in the Korean UI');
 });
@@ -326,12 +327,12 @@ test('per-message time: "Measure on this chat" lists the 5 slowest messages unde
 });
 
 
-test('item 10: summary shows the estimated time saved = (skips + hits + streaming skips) x average run time', async ({ each }) => {
+test('item 10: summary shows the estimated time saved = (hits + streaming skips) x average run time + skips x its matching part', async ({ each }) => {
     const r = await each('insights', null, { variants: ['baseline', 'current'] });
     assert.doesNotMatch(r.baseline.text, /≈/);
     const m = /Estimated time saved: ≈([\d.]+) ms/.exec(r.current.text);
     assert.ok(m, r.current.text);
-    const want = reportRows(r.current.text).reduce((acc, x) => acc + (num(x.Runs) ? (num(x.Skips) + num(x.Hits) + num(x['Stream skips'])) * num(x['Total ms']) / num(x.Runs) : 0), 0);
+    const want = r.current.rows.reduce((acc, x) => acc + (x.runs ? (x.skips * (x.totalMs - x.replacerMs) + (x.hits + x.streamSkips) * x.totalMs) / x.runs : 0), 0);
     assert.ok(want > 0);
     assert.ok(Math.abs(num(m[1]) - want) <= want * 0.02 + 0.05, `${m[1]} vs ${want}`);
 });
@@ -412,7 +413,7 @@ test('exports and slash verbs: JSON and CSV (buttons and /regexperf), /regexperf
     assert.equal(r.offPartial, 'Turned off: Betamax', 'a unique partial match works');
     assert.equal(r.offNone, 'Usage: /regexperf off <script name>');
     assert.deepEqual(r.disabled, [false, true, true]);
-    assert.match(r.help, /\/regexperf json|\/regexperf csv|\/regexperf measure|\/regexperf off/);
+    for (const verb of ['json', 'csv', 'measure', 'stress', 'off']) assert.match(r.help, new RegExp(`/regexperf ${verb}`));
 });
 
 test('chat open: optional auto-measure and a one-time hint when the first render was slow', async ({ each }) => {
@@ -434,7 +435,7 @@ test('reset settings restores the defaults; open sections are remembered across 
     assert.deepEqual(r.changed, { prefilter: false, memoMaxEntries: 4, persistDbMaxMB: 2 });
     const features = { ...r.after };
     delete features.ui;
-    assert.deepEqual(features, { profiler: true, profilerSampling: false, timeReplacer: true, prefilter: true, memo: true, memoStatic: true, memoPostHoc: true, fastPath: true, fastPathStatic: true, htmlMemo: true, sanitizeMemo: true, markdownMemo: true, htmlMemoMaxEntries: 2000, htmlMemoMaxMB: 32, streamingIncremental: true, streamingParagraphCache: true, adaptive: true, frameStats: false, memoMaxEntries: 3000, memoMaxLen: 20000, memoMaxMB: 64, streamingSkip: true, streamingThrottle: false, streamingThrottleMs: 500, persist: true, persistMaxLen: 60000, persistDbMaxMB: 64, memoHashKeys: false, autoMeasure: false, loadHintMs: 3000, fuse: false, fuseLen: 20000, breaker: false, breakerMs: 500, breakerCount: 3, lint: true, listBadges: true, boost: true, cardCheck: true, schema: 1 }, 'defaultSettings');
+    assert.deepEqual(features, { profiler: true, profilerSampling: false, timeReplacer: true, prefilter: true, memo: true, memoStatic: true, memoPostHoc: true, fastPath: true, fastPathStatic: true, htmlMemo: true, sanitizeMemo: true, markdownMemo: true, htmlMemoMaxEntries: 2000, htmlMemoMaxMB: 32, streamingIncremental: true, streamingParagraphCache: true, adaptive: true, frameStats: false, memoMaxEntries: 3000, memoMaxLen: 20000, memoMaxMB: 64, streamingSkip: true, streamingThrottle: false, streamingThrottleMs: 500, persist: true, persistMaxLen: 60000, persistDbMaxMB: 64, memoHashKeys: false, autoMeasure: false, loadHintMs: 3000, fuse: false, fuseLen: 20000, breaker: false, breakerMs: 500, breakerCount: 3, lint: true, listBadges: true, boost: true, cardCheck: true, freezeGuard: true, schema: 1 }, 'defaultSettings');
     assert.deepEqual(r.controls, { prefilter: true, memoMaxEntries: '3000', persistDbMaxMB: '64' }, 'the controls follow');
     assert.ok(r.saved >= 1, 'saved');
     assert.equal(r.toast, 'Settings restored to their defaults.');
@@ -566,7 +567,7 @@ test('release hygiene: manifest version in the changelog, auto_update on, screen
 test('unchanged vs baseline: settings, controls, toggles, /regexperf and ⑤ clearing behave as before', async ({ each }) => {
     for (const locale of ['ko-kr', 'en']) {
         const r = await each('ux', null, { locale, variants: ['baseline', 'current'] });
-        const added = ['memoMaxMB', 'streamingThrottle', 'streamingThrottleMs', 'persistDbMaxMB', 'memoHashKeys', 'autoMeasure', 'loadHintMs', 'ui', 'fastPath', 'memoStatic', 'memoPostHoc', 'profilerSampling', 'timeReplacer', 'fuse', 'fuseLen', 'breaker', 'breakerMs', 'breakerCount', 'lint', 'listBadges', 'fastPathStatic', 'htmlMemo', 'htmlMemoMaxEntries', 'htmlMemoMaxMB', 'streamingIncremental', 'adaptive', 'frameStats', 'streamingParagraphCache', 'boost', 'cardCheck', 'sanitizeMemo', 'markdownMemo', 'schema'];
+        const added = ['memoMaxMB', 'streamingThrottle', 'streamingThrottleMs', 'persistDbMaxMB', 'memoHashKeys', 'autoMeasure', 'loadHintMs', 'ui', 'fastPath', 'memoStatic', 'memoPostHoc', 'profilerSampling', 'timeReplacer', 'fuse', 'fuseLen', 'breaker', 'breakerMs', 'breakerCount', 'lint', 'listBadges', 'fastPathStatic', 'htmlMemo', 'htmlMemoMaxEntries', 'htmlMemoMaxMB', 'streamingIncremental', 'adaptive', 'frameStats', 'streamingParagraphCache', 'boost', 'cardCheck', 'sanitizeMemo', 'markdownMemo', 'freezeGuard', 'schema'];
         assert.deepEqual(Object.keys(r.current.initial).filter(k => !added.includes(k)), Object.keys(r.baseline.initial));
         // ⑤ is on by default since it stores in IndexedDB instead of the chat file (0.5.0)
         for (const [k, v] of Object.entries(r.baseline.initial)) if (k !== 'persist') assert.equal(r.current.initial[k], v, `default ${k}`);
@@ -579,11 +580,11 @@ test('unchanged vs baseline: settings, controls, toggles, /regexperf and ⑤ cle
         // ⑥ verifies a script's first fast-path runs against SillyTavern's callback, so those runs execute the regex twice
         assert.deepEqual({ ...r.current.toggled, rerun: Math.min(r.current.toggled.rerun, 1) }, r.baseline.toggled);
         // ⑤ now stores the formatted HTML (h) in an IndexedDB row instead of the after-regex text (v / same) in the chat
-        assert.deepEqual(r.current.stored, ['at,chat,h,id,k,n,s,sk'], 'a row holds the HTML and, since 0.10.0, the sanitized HTML and its key');
+        assert.deepEqual(r.current.stored, ['at,chat,h,id,k,ms,n,s,sk'], 'a row holds the HTML and, since 0.10.0, the sanitized HTML and its key');
         assert.deepEqual(r.current.storedInChat, [], 'nothing is written into the chat');
         assert.deepEqual(r.baseline.storedInChat, ['k', 'same']);
         // the argument help grew with the new verbs; SillyTavern shows it as HTML (0.8.0: escaped and translated)
-        assert.deepEqual(r.current.slash.args, [`reset | text | json | csv | measure | off &lt;${locale === 'ko-kr' ? '스크립트 이름' : 'script name'}&gt;`]);
+        assert.deepEqual(r.current.slash.args, [`reset | text | json | csv | measure | stress | off &lt;${locale === 'ko-kr' ? '스크립트 이름' : 'script name'}&gt;`]);
         // the button cleared the one row; the chat file held nothing, so it was not saved (the baseline saved its chat)
         assert.deepEqual({ ...r.current.cleared, saved: 0, toast: 0 }, { ...r.baseline.cleared, saved: 0, toast: 0, rows: 0 });
         assert.equal(r.current.cleared.saved, 0);
@@ -880,7 +881,7 @@ test('⑨ HTML cache: a re-render reuses the formatted HTML (the converter sees 
 test('⑨ with ⑤: the finished HTML is stored (h) and serves the chat when it opens again', async ({ each }) => {
     const r = (await each('htmlMemo', { persist: true }, { variants: ['current'] })).current;
     assert.deepEqual(r.stored, [null, null, null], 'nothing is written into the chat');
-    assert.deepEqual(r.rows, ['at,chat,h,id,k,n,s,sk'], 'one row, with its sanitized HTML: the volatile message and the reasoning are not stored');
+    assert.deepEqual(r.rows, ['at,chat,h,id,k,ms,n,s,sk'], 'one row, with its sanitized HTML: the volatile message and the reasoning are not stored');
     assert.ok(r.fromChat[1] < 10, `served from the row read back from IndexedDB (${r.fromChat[1]} chars converted)`);
     assert.equal(r.fromChat[0], r.first[0]);
     assert.ok(r.persistHits >= 1);
@@ -1060,14 +1061,12 @@ test('① felt: a long task is split into the display passes it held and the res
     assert.match(r.text, /display renders inside those tasks: [\d.]+ ms of [\d.]+ ms; the latest task: [\d.]+ ms of [\d.]+ ms/);
 });
 
-test('⑤ in SillyTavern\'s order: a chat printed before its CHAT_CHANGED gets its own rows; the first render after a switch is served after a head start, else the next one', async ({ each }) => {
+test('⑤ in SillyTavern\'s order: a chat printed before its CHAT_CHANGED gets its own rows, and its first render is served from them', async ({ each }) => {
     const r = (await each('persistChatOrder', null, { variants: ['current'] })).current;
     assert.deepEqual(r.rows, { a: 2, b: 3 }, 'the rows of a chat printed before CHAT_CHANGED belong to that chat');
-    assert.equal(r.firstRenderHits, 0, 'without a head start the first pass only starts the read');
+    assert.equal(r.firstRenderHits, 0, 'printed unannounced, the first pass only starts the read');
     assert.equal(r.nextRenderHits, 2, 'the next render is served');
-    assert.equal(r.headStartHits, 3, 'rows read while #chat was empty serve the first render');
-    assert.equal(r.openChatHits, 2, 'the id set after clearChat()\'s own awaits (openCharacterChat): the read starts then, and serves the first render');
-    assert.equal(r.selectCharacterHits, 3, 'no id at the clear, then the next character\'s (selectCharacterById): the same');
+    assert.deepEqual(r.openedHits, [3, 2], 'the rows are read before SillyTavern prints the chat');
     assert.equal(r.rowsAfter, 5, 'no row was filed under another chat');
 });
 
@@ -1535,7 +1534,7 @@ test('"Reset stats" during a measurement: the stats are still reset when it ends
 
 test('lint "missing g": only where g would replace more, so not for a pattern anchored at the start', async ({ each }) => {
     const r = (await each('lintAnchored', null, { variants: ['current'] })).current;
-    assert.deepEqual(r, ['After', 'Twice']);
+    assert.deepEqual(r, ['After', 'Image', 'Note', 'Think', 'Twice']);
 });
 
 test('⑦ a script skipped every time is listed in the table with its mark', async ({ each }) => {
@@ -1617,7 +1616,7 @@ test('① counts a match that changed nothing without running the pattern a seco
 
 test('order conflicts: a script that formats a block before another one cleans up its tags is none; swapping the scripts clears the advice', async ({ each }) => {
     const r = (await each('conflictOrder', null, { variants: ['current'] })).current;
-    assert.deepEqual(r, { cardFirst: [], stripFirst: ['Strip > Card'], swapped: [] });
+    assert.deepEqual(r, { cardFirst: [], stripFirst: ['Strip > Card'], swapped: [], wide: [] });
 });
 
 test('"Measure on this chat" trips no script for ⑧ and keeps nothing when the chat grew or was opened again meanwhile', async ({ each }) => {
@@ -1886,7 +1885,7 @@ test('feature 2: the last reply\'s prompt and save: regex time, runs, what ② a
 test('feature 3: a character\'s scripts are checked when its chat opens: a toast names the risky and the invalid ones, once; the option turns it off', async ({ each }) => {
     const r = (await each('cardCheck', null, { variants: ['current'] })).current;
     assert.equal(r.length, 1, JSON.stringify(r));
-    assert.equal(r[0], 'warning: Scripts of Carda: exponential backtracking risk: Words; invalid pattern: Broken. Not allowed yet. To keep such a script from freezing the page: ⑧ circuit breaker');
+    assert.equal(r[0], 'warning: Scripts of Carda: exponential backtracking risk: Words; invalid pattern: Broken. Not allowed yet. Should one freeze the page, it is off when you load the page again (⑪).');
     const off = (await each('cardCheck', { on: false }, { variants: ['current'] })).current;
     assert.deepEqual(off, []);
 });
@@ -1898,7 +1897,8 @@ test('the lint and the order check run no pattern where it can backtrack for eve
     assert.deepEqual(r.current.out, r.none.out);
     assert.ok(r.current.ms < 250, `3 messages took ${r.current.ms} ms: a pattern ran where SillyTavern does not run it (froze the page in 0.8.0)`);
     assert.match(r.current.conflict ?? '', /^"Strip b" runs first and removes the literal "After b" looks for: 3 times \(match not verified: a long input, or a pattern too costly to run again\)$/);
-    assert.deepEqual(r.current.probes, { digit: 16, open: 0 }, 'the search for a second match: 16 runs of a cheap pattern, none of one starting with [\\s\\S]*?');
+    assert.equal(r.current.advice, 'Possible order conflict: Strip b runs first and removes text After b needs (3 times). Match not verified: a long input, or a pattern too costly to run again.');
+    assert.deepEqual(r.current.probes, { digit: 16, open: 0, twice: 0 }, 'the search for a second match: 16 runs of a cheap pattern, none of one starting with [\\s\\S]*?');
 });
 
 test('"Measure on this chat" keeps ⑩\'s rewrite of a pattern whose backtracking it removes, in the features-off pass too', async ({ each }) => {
@@ -1963,4 +1963,287 @@ test('⑨ markdown conversions: a reprint after a script edit or a rename conver
     assert.ok(c.after.outs.every(out => out.endsWith('<!--q-->')));
     assert.equal(c.warnings, 1);
     assert.deepEqual([c.pipeline.off, c.pipeline.fallbacks], [true, 1]);
+});
+
+// ---- 0.12.0 ----
+
+const wait = (ms) => new Promise(ok => setTimeout(ok, ms));
+test('⑪ freeze guard: a script that never came back is off on every later page, until Undo; then nothing is left of it', async ({ open }) => {
+    const frozen = await open('current');
+    const cdp = await frozen.page.createCDPSession();
+    frozen.run('freezeGuard', { step: 'hang' }).catch(() => {});
+    await wait(4000);
+    cdp.send('Page.crash').catch(() => {}); // the hung page is killed, as the browser's "page unresponsive" dialog does
+    await wait(300);
+    await frozen.close().catch(() => {});
+    const page = async (step) => {
+        const p = await open('current');
+        const r = await p.run('freezeGuard', { step });
+        await p.close();
+        return r;
+    };
+    const off = await page('off');
+    assert.equal(off.shown, 'a'.repeat(63) + 'b', 'the message shows without the script, the others run');
+    assert.deepEqual([off.early, off.toasts], [0, 1], 'told once, when the script is skipped');
+    assert.equal(off.toastText, '"Hangs <b>" froze the page: it had not finished on 65 characters (message #1) after 3 s. It is off until you turn it back on or edit its pattern. Undo Open script');
+    assert.equal(off.badge, 'Froze the page: off until you turn it back on or edit its pattern. Click to turn it back on.');
+    assert.deepEqual([off.row.tripped, off.row.froze, off.row.broken], [true, true, 2]);
+    assert.match(off.flags, /froze the page/);
+    const gone = await page('gone');
+    assert.deepEqual(gone.listed, [['Hangs <b>'], ['Fine']], 'listed while a script has the pattern, before it ran too');
+    assert.doesNotMatch(gone.text, /Hangs/);
+    const undo = await page('undo');
+    assert.deepEqual([undo.shown, undo.toastText], [off.shown, off.toastText], 'off on the next page too');
+    assert.equal(undo.undone, 'x', 'Undo turns it back on');
+    assert.deepEqual(await page('clean'), { early: 0, shown: 'x', toasts: [], warnings: [] });
+});
+
+test('feature 3: a preset\'s scripts are checked too, at the first chat and when another preset is selected, once each', async ({ each }) => {
+    const r = (await each('presetCheck', null, { variants: ['current'] })).current;
+    const tail = 'Should one freeze the page, it is off when you load the page again (⑪).';
+    assert.deepEqual(r, {
+        opened: [`warning: Scripts of the preset "Default": exponential backtracking risk: First. ${tail}`],
+        again: [],
+        other: [`warning: Scripts of the preset "Other": exponential backtracking risk: Second; invalid pattern: Broken. Not allowed yet. ${tail}`],
+        back: [],
+        plain: [],
+    });
+});
+
+test('stress test: names the patterns that take over 500 ms on a text made for them, marked by the analyzer or not, and none that never does; the page stays usable; a click stops it', async ({ each }) => {
+    const r = (await each('stressTest', null, { variants: ['current'] })).current;
+    const slow = Object.entries(r.results).filter(([, x]) => x.slow).map(([name]) => name);
+    assert.deepEqual(slow, Object.keys(r.results).filter(name => name.startsWith('Bad')), JSON.stringify(r.results));
+    assert.deepEqual([slow.length, Object.keys(r.results).length], [12, 21], 'a script that is turned off is left out');
+    assert.match(r.told, /^Stress test of 21 patterns, on texts of up to 5000 characters made to make them backtrack: 12 took over 500 ms\.\n"Bad 0": over 500 ms on \d+ characters, starting "a+/);
+    assert.ok(r.gap < 400, `the page answered every ${r.gap} ms at least`);
+    assert.deepEqual(Object.keys(r.marks.bad), ['stress'], 'no static mark for .*a.*b');
+    assert.match(r.marks.bad.stress, /^Stress test: over 500 ms on \d+ characters, starting "a+/);
+    assert.match(r.marks.good['(a+)+'], /\nStress test: at most [\d.]+ ms on texts of up to 5000 characters\.$/, 'the static mark says that the test did not confirm it');
+    assert.equal(r.idle, 'Stress-test patterns');
+    assert.match(r.busy, /^Testing \d+ of 21 \(click to stop\)$/);
+    assert.equal(r.again, 'A stress test is already running.');
+    assert.equal(r.after, r.idle);
+    assert.match(r.stopped, /^Stress test of \d patterns \(stopped before the other \d+\)/);
+});
+
+const current = { variants: ['current'] };
+const both = { variants: ['none', 'current'] };
+
+test('⑨ ⑤ key: a hidden message is formatted anew when it crosses a script\'s depth limit, as SillyTavern counts its depth', async ({ each }) => {
+    const r = await each('hiddenDepth', null, both);
+    assert.deepEqual(r.current, r.none);
+});
+
+test('a find pattern with a macro inside a macro keeps its own replacement when it comes to equal another script\'s pattern', async ({ each }) => {
+    const r = await each('nestedMacroFind', null, both);
+    assert.deepEqual(r.current, r.none);
+});
+
+test('⑥ a named group called char is a group, not the {{char}} marker: the script keeps its fast path', async ({ each }) => {
+    const r = await each('groupNamedChar', null, both);
+    assert.deepEqual(r.current.out, r.none.out);
+    assert.ok(r.current.fast.speaker > 0);
+    assert.equal(r.current.fast.char, r.current.fast.speaker);
+    assert.deepEqual(r.current.warnings, []);
+});
+
+test('order conflicts are found past a script that leaves the text alone', async ({ each }) => {
+    assert.deepEqual((await each('conflictBetween', null, current)).current, [['Strip tags', 'Mood card', 6]]);
+});
+
+test('① the sampling counts a prompt script\'s first runs; the last reply\'s figures leave out the streaming updates', async ({ each }) => {
+    const r = (await each('countedRuns', null, current)).current;
+    assert.equal(r.light, true, 'the sampling is on');
+    assert.equal(r.prompt, 30);
+    assert.ok(r.generation >= 30 && r.generation <= 34, `30 prompt runs and the save of the finished reply: ${r.generation}`);
+});
+
+test('⑨ ⑤ the time saved is what the stored renders took, also with no full render since', async ({ each }) => {
+    const r = (await each('storedSaving', null, current)).current;
+    assert.equal(r.served?.[0], 5, JSON.stringify(r));
+    assert.ok(r.served[1] > r.full * 0.7 && r.served[1] < r.full * 1.5, `the five stored renders took ${r.full} ms: ${JSON.stringify(r)}`);
+    assert.equal(r.after[0], 6);
+    assert.ok(r.after[1] > r.served[1] * 1.1, `one heavy render more: ${JSON.stringify(r)}`);
+});
+
+test('the time stored HTML saves leaves out the setup its first render did', async ({ each }) => {
+    const r = (await each('setupSaving', null, current)).current;
+    assert.equal(r.htmlHits, 20, JSON.stringify(r));
+    assert.ok(r.first > 5, `the setup took ${r.first} ms`);
+    assert.ok(r.htmlSavedMs < r.first * 20 / 3, JSON.stringify(r)); // each reuse counted the setup
+});
+
+test('lint: a reference to a group name the pattern does not have', async ({ each }) => {
+    assert.deepEqual((await each('misspelledGroup', null, current)).current, [['group-ref', 'Typo']]);
+});
+
+test('the lint\'s own search does not freeze on a full-width separator or a counted repeat', async ({ each }) => {
+    const r = await each('ownSearch', null, both);
+    assert.deepEqual(r.current.out, r.none.out);
+    assert.ok(r.current.ms < r.none.ms + 200, `${r.current.ms} ms, SillyTavern alone ${r.none.ms} ms`);
+});
+
+test('"Measure on this chat" lets timers run, and ends when one opens a chat', async ({ each }) => {
+    const r = (await each('measureYields', null, current)).current;
+    assert.match(r.told, /^The chat changed during the measurement/);
+    assert.ok(r.ticks >= 3, `${r.ticks} ticks`);
+});
+
+test('⑤ serves the first chat of a fresh page, one printed before APP_READY too; each result is counted once', async ({ open }) => {
+    const chatId = 'first-chat';
+    const page = async (step, options) => {
+        const p = await open('current', options);
+        try { return await p.run('firstChat', { step, chatId }); } finally { await p.close(); }
+    };
+    const stored = await page('store');
+    assert.deepEqual([stored.converted, stored.hits, stored.stores], [12, 0, 12]);
+    for (const [step, options] of [['first', {}], ['autoload', { ready: false }]]) {
+        const r = await page(step, options);
+        assert.deepEqual(r.out, stored.out, step);
+        assert.deepEqual([r.hits, r.stores], [12, 0], step);
+        assert.ok(r.loadMs > 0, `${step}: the opening is timed`);
+    }
+});
+
+test('⑤ results of another SillyTavern version or set of extensions are not served', async ({ each }) => {
+    assert.deepEqual((await each('storedElsewhere', null, current)).current, { same: 2, updated: 0, installed: 0, reordered: 2 });
+});
+
+test('⑨ ⑤ keep nothing while "Non-markdown strings" holds a macro that can change', async ({ each }) => {
+    assert.deepEqual((await each('escapeMacro', null, current)).current, { '{{getvar::sep}}': 0, '{{char}},***': 2 });
+});
+
+test('another extension\'s hook gets its own text formatted while a stored result is shown', async ({ each }) => {
+    const r = await each('hookFormats', null, both);
+    assert.deepEqual(r.current, r.none);
+});
+
+test('⑤ goes on storing after another tab deletes its database, also while the rows are counted', async ({ each }) => {
+    const r = (await each('closedWhileCounting', null, current)).current;
+    assert.deepEqual(r, { out: [10, 10, 10], warnings: [] });
+});
+
+test('⑨ the entry limit counts messages, whatever is kept for each', async ({ each }) => {
+    assert.equal((await each('htmlMemoRoom', null, current)).current, 10);
+});
+
+test('printing a chat builds SillyTavern\'s context once', async ({ each }) => {
+    const r = await each('printContexts', null, both);
+    assert.deepEqual(r.current.out, r.none.out);
+    assert.ok(r.current.contexts - r.none.contexts <= 5, `${r.current.contexts} for 40 messages`);
+});
+
+test('/regexperf off takes a quoted name and tells the outcome once', async ({ each }) => {
+    assert.deepEqual((await each('offQuoted', null, current)).current, { told: 'Turned off: Alpha one', off: [true, false], toasts: [['info', 'Turned off: Alpha one']] });
+});
+
+test('⚡ follows its message past a deletion, and goes nowhere once it is gone', async ({ each }) => {
+    assert.deepEqual((await each('spikeMoved', null, current)).current, { before: ['2', 2], deleted: ['1', 1], edited: ['2', 2], gone: [null, null] });
+});
+
+test('cost chips claim no time for a script that was never timed', async ({ each }) => {
+    const r = (await each('chipUntimed', null, current)).current;
+    assert.match(r.timed, /^[\d.]+ ms/);
+    assert.equal(r.served, null);
+});
+
+test('the table\'s badges stay in reach beside a long script name, however many there are', async ({ each }) => {
+    assert.deepEqual((await each('longName', null, { ...current, theme: true })).current, { 900: ['⚡'], 330: ['⚡'] });
+    const many = ['(a+)+', 'stress', 'off', '⚡'];
+    assert.deepEqual((await each('longName', { many: true }, { ...current, theme: true })).current, { 900: many, 330: many });
+});
+
+test('the stress test: no script on, a script with a macro in its pattern, ⑩ switched meanwhile', async ({ each }) => {
+    const r = (await each('stressEdges', null, current)).current;
+    assert.deepEqual(r.none, [['No script is on: there is nothing to test.'], 'Stress-test patterns']);
+    assert.deepEqual(r.midway, ['', false], 'no result before the test is done');
+    assert.deepEqual(r.slow, ['Macro', 'Eased'], 'tested again in the form the patterns run in without ⑩');
+    assert.match(r.unboosted[0], /^Stress test of 3 patterns, .* 2 took over 500 ms\.$/);
+    assert.ok(r.macro.includes('stress'), r.macro.join());
+    assert.match(r.twins[0], /^Stress test of 2 patterns, .* 2 took over 500 ms\.$/);
+    assert.deepEqual(r.twins[1], ['As it is', 'Escaped']);
+    assert.deepEqual(r.blocked, [['The stress test could not run: blocked'], '']);
+    assert.deepEqual(r.allOff, [['No script is on: there is nothing to test.'], '']);
+});
+
+test('⑤ ⑨ serve nothing stored before another extension added its hook or its showdown extension', async ({ each }) => {
+    for (const kind of ['hook', 'converter']) {
+        const r = await each('lateHook', { kind }, both);
+        assert.deepEqual(r.current.out, r.none.out, kind);
+        assert.equal(r.current.hits, 4, `${kind}: what is stored with it is served`);
+    }
+});
+
+test('⑤ a hook another extension added before this one started counts like one added after it', async ({ open }) => {
+    const page = async (options, arg) => {
+        const p = await open('current', options);
+        const { out, hits } = await p.run('hookPages', arg);
+        await p.close();
+        return [out.filter(html => html.includes('(seen)')).length, hits];
+    };
+    const early = { seenHook: true };
+    assert.deepEqual([await page(), await page()], [[0, 0], [0, 2]]);
+    assert.deepEqual([await page(early), await page(early)], [[2, 0], [2, 2]], 'nothing stored without it is served');
+    assert.deepEqual(await page({}, { late: true }), [2, 2], 'started later on this page: the same hook');
+    assert.deepEqual(await page(), [0, 0], 'gone again');
+    for (const order of ['MIN_SAFE_INTEGER', 'MAX_SAFE_INTEGER']) assert.deepEqual(await page({}, { late: true, order }), [2, 0], `with this extension's own order, ${order}`);
+});
+
+test('another extension\'s hook that formats a message of its own leaves the stored one it runs for in place', async ({ each }) => {
+    const r = await each('hookNests', null, both);
+    assert.deepEqual(r.current, r.none);
+});
+
+test('⑤ ⑨ a script whose pattern does not compile until a variable is set applies once it is', async ({ each }) => {
+    const r = await each('untilSet', null, both);
+    assert.deepEqual(r.current, r.none);
+    assert.ok(r.none.at(-1).includes('[late]'));
+});
+
+test('changing find patterns that come to equal another script\'s keep their own replacements', async ({ each }) => {
+    const r = await each('changingFinds', null, both);
+    assert.deepEqual(r.current, r.none);
+});
+
+test('③ ⑥ ⑨ changing find patterns that can never be equal, and a script broken as it is written, cost no reuse', async ({ each }) => {
+    const r = (await each('changingApart', null, current)).current;
+    assert.deepEqual(r, { runs: [['A', 10, true], ['B', 10, true]], htmlHits: 4 });
+});
+
+test('⑨ an e-mail address, which showdown encodes at random, does not turn the kept conversions off', async ({ each }) => {
+    const r = (await each('addressLinks', null, current)).current;
+    assert.deepEqual([r.markdown.off, r.markdown.fallbacks, r.warnings], [false, 0, []]);
+    assert.ok(r.markdown.hits > 0);
+});
+
+test('⑤ a long chat opens with the rows of the messages it shows, the rest are read after', async ({ each }) => {
+    assert.deepEqual((await each('longChatRead', { hook: false }, current)).current, { wholeBefore: 0, printed: 100, wholeAfter: 1, older: 100, rows: 600 });
+    for (const hook of ['all', 'the character\'s']) assert.deepEqual((await each('longChatRead', { hook }, current)).current, { wholeBefore: 1, printed: 100, wholeAfter: 1, older: 100, rows: 600 }, hook);
+});
+
+test('⑤ rows stored while a long chat\'s are still being read are counted once', async ({ each }) => {
+    const r = (await each('countsWhileReading', null, current)).current;
+    r.forEach(([counted, there], i) => assert.deepEqual(counted, there, `step ${i}`));
+});
+
+test('④ paragraph cache: a heading that comes again in the reply has the id SillyTavern gives it', async ({ each }) => {
+    const r = await each('repeatedHeading', null, both);
+    assert.deepEqual(r.current.out, r.none.out);
+    assert.ok(r.none.out.at(-1).includes('id="one-2"'));
+    assert.deepEqual(r.current.paragraph, { passes: 6, hits: 0, fallbacks: 0 }, 'whole conversions only while the repeated one is in the last paragraph');
+});
+
+test('④ paragraph cache: a boundary is looked for again when a script takes out what followed it', async ({ each }) => {
+    assert.deepEqual((await each('blockGoesAway', null, current)).current, [0, 1, 1, 2]);
+});
+
+test('⑤ a chat opened while old results are dropped does not wait for that', async ({ each }) => {
+    const r = (await each('openWhileEvicting', null, current)).current;
+    assert.ok(r.during, 'they were being dropped');
+    assert.ok(r.waited < 300, `${r.waited} ms`);
+});
+
+test('without the MessageFormatter hooks only the options that need them are locked', async ({ each }) => {
+    assert.deepEqual((await each('noHooksOptions', null, { ...current, hooks: false })).current, { rpk_memoStatic: false, rpk_fastPathStatic: false, rpk_htmlMemo: true, rpk_persist: true });
 });
