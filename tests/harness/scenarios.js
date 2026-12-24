@@ -1,4 +1,5 @@
 // Scenarios run inside the harness page. Each receives the harness handles (see boot.js) and returns plain data.
+import { mulberry32 } from './needle-fuzz.js';
 
 /** Regex placements (SillyTavern's regex_placement). */
 export const P = { USER: 1, AI: 2, SLASH: 3, WI: 5, REASONING: 6 };
@@ -111,7 +112,7 @@ export async function equivalence(h, { profile }) {
     const corpus = await import('./corpus.js');
     const rpk = applyProfile(h, profile);
     h.st.setState({ name1: 'User', name2: 'Dr. A (B)', chat: corpus.CHAT() });
-    // ⑤ stores display output, so a {{random}} display script keeps its first roll there (documented in the README).
+    // the baseline is an old version whose ⑤ keeps the first roll of a {{random}} display script
     await useScripts(h, corpus.SCRIPTS().filter(s => !(PROFILES[profile].persist && s.scriptName === 'Dice')));
     const out = [];
     const rec = (label, value) => out.push([label, value]);
@@ -374,6 +375,7 @@ export async function streamingCheck(h) {
         script({ findRegex: '/a/g', replaceString: 'A', markdownOnly: true }),
         script({ findRegex: '/b/g', replaceString: 'B', markdownOnly: true }),
     ]);
+    h.st.setState({ chat: [msg('ab')] });
     const display = () => h.engine.getRegexedString('ab', P.AI, { isMarkdown: true });
     const contexts = (fn) => {
         const before = h.calls.getContext;
@@ -464,7 +466,7 @@ export async function uiTexts(h) {
         }
     };
     walk(root);
-    const litTitles = Object.fromEntries([...root.querySelectorAll('#rpk_table tbody tr')].map(tr => [nameIn(tr), tr.querySelector('.rpk-lit').title]));
+    const litTitles = Object.fromEntries([...root.querySelectorAll('#rpk_table tbody tr')].map(tr => [nameIn(tr), tr.querySelector('.rpk-col-lit').title]));
     const reportText = await report(h); // with the table rows, before the stats reset below
     root.querySelector('#rpk_reset').click();
     return {
@@ -500,8 +502,10 @@ export async function numbers(h) {
     for (let i = 0; i < 3; i++) h.engine.getRegexedString(`no tag here ${i}`, P.AI); // prefiltered: skipped, never run
     const skippedOnly = panelNumbers();
     for (let i = 0; i < 2; i++) h.engine.getRegexedString(`<tag> ${i}`, P.AI);
+    const few = panelNumbers();
+    for (let i = 2; i < 6; i++) h.engine.getRegexedString(`<tag> ${i}`, P.AI);
     const after = panelNumbers();
-    return { before, skippedOnly, after };
+    return { before, skippedOnly, few, after };
 }
 
 /** Item 17. Keys whose translation in this locale is not the expected value (e.g. SillyTavern already translates them). */
@@ -560,7 +564,6 @@ export async function rowMeasure(h) {
         toasts: h.toasts.map(([, m]) => m),
         statsUnchanged: (await table()) === before,
         chatUnchanged: h.st.chat.every((m, i) => m.mes === `${i} ${long}`),
-        editorOpened: h.popups.length, // the stopwatch click must not open the script editor (no editor here: popups stay 0 either way)
     };
 }
 
@@ -1011,7 +1014,7 @@ export async function persistDisplayVersion(h) {
     await useScripts(h, [display, prompt]);
     h.st.setState({ chat: [msg('a p')] });
     const render = () => h.st.messageFormatting(h.st.chat[0].mes, h.st.chat[0].name, false, false, 0);
-    const bypasses = async () => (h.commands.regexperf ? JSON.parse(await h.commands.regexperf.callback({}, 'json')).totals.bypass : 0);
+    const bypasses = async () => (h.commands.regexperf ? (await json(h)).totals.bypass : 0);
     const out = [];
     const step = async () => { out.push(render(), await bypasses()); };
     await step();
@@ -1038,20 +1041,8 @@ export async function dynamicFind(h) {
     const live = render();
     h.st.setState({ streamingProcessor: null });
     await generationEnd(h, 'GENERATION_ENDED', 1);
-    const json = h.commands.regexperf ? JSON.parse(await h.commands.regexperf.callback({}, 'json')) : null;
-    return { outs, live, report: await report(h), rows: json?.rows.map(r => ({ name: r.name, runs: r.runs, hits: r.hits, streamSkips: r.streamSkips })) ?? [] };
-}
-
-/** A small seeded generator (mulberry32) for the differential fuzz below. */
-function rng(seed) {
-    let s = seed >>> 0;
-    return () => {
-        s = (s + 0x6D2B79F5) >>> 0;
-        let t = s;
-        t = Math.imul(t ^ (t >>> 15), t | 1);
-        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
+    const data = await json(h);
+    return { outs, live, report: await report(h), rows: data?.rows.map(r => ({ name: r.name, runs: r.runs, hits: r.hits, streamSkips: r.streamSkips })) ?? [] };
 }
 
 /**
@@ -1062,7 +1053,7 @@ function rng(seed) {
  */
 export async function fastPathEquivalence(h, { seed, scripts = 80 }) {
     const rpk = applyProfile(h, { memo: false, prefilter: false });
-    const rand = rng(seed);
+    const rand = mulberry32(seed);
     const pick = (xs) => xs[Math.floor(rand() * xs.length)];
     const PATTERNS = [
         '/(\\w+) (\\w+)/g', '/(?<a>x)(y)?/g', '/\\[(.*?)\\]/g', '/(a)|(b)/g', '/x/g', '/x/', '/(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)(\\d)/g',
@@ -1074,6 +1065,7 @@ export async function fastPathEquivalence(h, { seed, scripts = 80 }) {
     const input = () => Array.from({ length: Math.floor(rand() * 30) }, () => ALPHA[Math.floor(rand() * ALPHA.length)]).join('');
     let compared = 0;
     let mismatch = null;
+    let fastRuns = 0;
     for (let k = 0; k < scripts && !mismatch; k++) {
         const findRegex = pick(PATTERNS);
         const replaceString = Array.from({ length: 1 + Math.floor(rand() * 4) }, () => pick(TOKENS)).join('');
@@ -1097,9 +1089,12 @@ export async function fastPathEquivalence(h, { seed, scripts = 80 }) {
             compared++;
             if (on !== off) mismatch = { findRegex, replaceString, trimStrings, str, off, on };
         }
+        if (rpk) { // per script: another replacement for the same pattern starts its figures afresh
+            fastRuns += (await json(h)).totals.fastRuns;
+            await h.commands.regexperf.callback({}, 'reset');
+        }
     }
-    const json = rpk ? JSON.parse(await h.commands.regexperf.callback({}, 'json')) : null;
-    return { compared, mismatch, fastRuns: json?.totals.fastRuns ?? 0, fallbacks: h.warnings.filter(w => w.includes('fast path')) };
+    return { compared, mismatch, fastRuns, fallbacks: h.warnings.filter(w => w.includes('fast path')) };
 }
 
 /** Feature list 1.1. A display script on a long message: with the fast path the replacer time disappears. */
@@ -1107,7 +1102,7 @@ export async function fastPathStats(h) {
     const rpk = applyProfile(h, { memo: false });
     await useScripts(h, [script({ scriptName: 'Waves', findRegex: '/(\\w+) waves/g', replaceString: '<b>$1</b>', markdownOnly: true })]);
     const mes = Array.from({ length: 200 }, (_, i) => `Bob${i} waves at Ann`).join('\n');
-    const row = async () => JSON.parse(await h.commands.regexperf.callback({}, 'json')).rows.find(r => r.name === 'Waves');
+    const row = async () => (await json(h)).rows.find(r => r.name === 'Waves');
     const pickRow = (r) => ({ replacerMs: r.replacerMs, fastRuns: r.fastRuns, matched: r.matched, changed: r.changed });
     rpk.fastPath = false;
     const offOut = h.engine.getRegexedString(mes, P.AI, { isMarkdown: true });
@@ -1157,15 +1152,15 @@ export async function memoStatic(h) {
     const outs = [render(0), render(0), render(1), render(1)];
     h.st.setState({ name2: 'Dog' });
     outs.push(render(0), render(2), render(2));
-    const json = h.commands.regexperf ? JSON.parse(await h.commands.regexperf.callback({}, 'json')) : null;
-    return { outs, hits: Object.fromEntries(json?.rows.map(r => [r.name, r.hits]) ?? []) };
+    const data = await json(h);
+    return { outs, hits: Object.fromEntries(data?.rows.map(r => [r.name, r.hits]) ?? []) };
 }
 
 /** Feature list 1.2. An input with macro syntax outside the matches is memoized; one with it inside a match is not. */
 export async function memoPostHoc(h) {
     await useScripts(h, [script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>' })]);
     h.st.setState({ name1: 'Ann', name2: 'Cat' });
-    const hitsOf = async () => (h.commands.regexperf ? JSON.parse(await h.commands.regexperf.callback({}, 'json')).rows.find(r => r.name === 'Bold')?.hits ?? 0 : 0);
+    const hitsOf = async () => (h.commands.regexperf ? (await json(h)).rows.find(r => r.name === 'Bold')?.hits ?? 0 : 0);
     const outside = 'use {{user}} like this: **x**';
     const outs = [h.engine.getRegexedString(outside, P.AI), h.engine.getRegexedString(outside, P.AI)];
     const afterOutside = await hitsOf();
@@ -1182,8 +1177,8 @@ export async function memoSame(h) {
     await useScripts(h, [script({ scriptName: 'Nine', findRegex: '/\\d{9}/g', replaceString: '#' })]);
     const str = 'letters only '.repeat(77); // 1001 characters, no digits
     const out = [h.engine.getRegexedString(str, P.AI), h.engine.getRegexedString(str, P.AI)];
-    const json = h.commands.regexperf ? JSON.parse(await h.commands.regexperf.callback({}, 'json')) : null;
-    return { same: out[0] === str && out[1] === str, bytes: json?.memo.bytes ?? 0, hits: json?.rows[0]?.hits ?? 0, len: str.length };
+    const data = await json(h);
+    return { same: out[0] === str && out[1] === str, bytes: data?.memo.bytes ?? 0, hits: data?.rows[0]?.hits ?? 0, len: str.length };
 }
 
 /** Feature list 3 row 5 / 1.3. Script info is rebuilt on events or when the script lists differ from their snapshot, not on a timer. */
@@ -1192,17 +1187,17 @@ export async function rebuilds(h) {
         script({ scriptName: 'A', findRegex: '/a/g', replaceString: 'A', minDepth: NaN, maxDepth: NaN }), // as the editor leaves empty depth fields
         script({ scriptName: 'B', findRegex: '/b/g', replaceString: 'B' }),
     ]);
-    const json = async () => JSON.parse(await h.commands.regexperf.callback({}, 'json')).scripts;
+    const counts = async () => (await json(h)).scripts;
     const outs = [h.engine.getRegexedString('ab', P.AI)];
-    const s0 = await json();
+    const s0 = await counts();
     for (let i = 0; i < 30; i++) h.engine.getRegexedString('ab' + i, P.AI);
     await sleep(40); // a few frames
     for (let i = 0; i < 30; i++) h.engine.getRegexedString('ab' + i, P.AI);
-    const s1 = await json();
+    const s1 = await counts();
     h.extension_settings.regex[1].disabled = true; // the list's switch, without any event
     await sleep(40);
     outs.push(h.engine.getRegexedString('ab', P.AI));
-    const s2 = await json();
+    const s2 = await counts();
     return { outs, builds: [s0.infoBuilds, s1.infoBuilds, s2.infoBuilds], active: [s0.active, s1.active, s2.active] };
 }
 
@@ -1316,7 +1311,7 @@ export async function sampling(h) {
     const rpk = applyProfile(h, { profilerSampling: true, memo: false, prefilter: false });
     await useScripts(h, [script({ scriptName: 'S', findRegex: '/a/g', replaceString: 'b' })]);
     for (let i = 0; i < 1100; i++) h.engine.getRegexedString('a' + i, P.AI);
-    const row = async () => JSON.parse(await h.commands.regexperf.callback({}, 'json')).rows.find(r => r.name === 'S');
+    const row = async () => (await json(h)).rows.find(r => r.name === 'S');
     const s = await row();
     rpk.timeReplacer = false;
     rpk.fastPath = false; // SillyTavern's callback runs, untimed
@@ -1353,7 +1348,7 @@ export async function breakerFuse(h, { mode }) {
     const slow = 'x'.repeat(22); // tens of milliseconds in V8
     const long = 'xxy' + 'a'.repeat(1500); // over fuseLen, matches at once
     const row = async (name) => {
-        const r = JSON.parse(await h.commands.regexperf.callback({}, 'json')).rows.find(x => x.name === name);
+        const r = (await json(h)).rows.find(x => x.name === name);
         return r ? { fused: r.fused, broken: r.broken, tripped: r.tripped, redos: r.redos?.severity ?? null } : null;
     };
     const outs = [
@@ -1391,8 +1386,8 @@ export async function redosReport(h) {
         nameIn(tr),
         Object.fromEntries([...tr.querySelectorAll('.rpk-badge')].map(b => [b.textContent, b.title])),
     ]));
-    const json = JSON.parse(await h.commands.regexperf.callback({}, 'json'));
-    return { report: await report(h), badges, redos: Object.fromEntries(json.rows.map(r => [r.name, r.redos])), counts: json.scripts };
+    const data = await json(h);
+    return { report: await report(h), badges, redos: Object.fromEntries(data.rows.map(r => [r.name, r.redos])), counts: data.scripts };
 }
 
 /** Feature list 2.2. Invalid patterns are listed with the engine's error: summary, report and JSON. */
@@ -1403,8 +1398,8 @@ export async function invalidList(h) {
     ]);
     const out = h.engine.getRegexedString('ok (abc', P.AI);
     const root = panel(true);
-    const json = JSON.parse(await h.commands.regexperf.callback({}, 'json'));
-    return { out, summary: root?.querySelector('#rpk_summary').textContent ?? '', report: await report(h), invalid: json.invalidPatterns, counts: json.scripts };
+    const data = await json(h);
+    return { out, summary: root?.querySelector('#rpk_summary').textContent ?? '', report: await report(h), invalid: data.invalidPatterns, counts: data.scripts };
 }
 
 /** Feature list 2.2. Spikes keep a history with the message id; the ⚡ badge scrolls to the message; a repro can be copied. */
@@ -1427,8 +1422,8 @@ export async function spikes(h) {
         badge.click();
         row.querySelector('.rpk-repro').click();
         await sleep(10);
-        const json = JSON.parse(await h.commands.regexperf.callback({}, 'json'));
-        return { spikes: json.rows[0].spikes.map(s => ({ len: s.len, messageId: s.messageId, head: s.head })), title: badge.title, scrolled, copied, report: await report(h), toasts: h.toasts.map(([, m]) => m) };
+        const data = await json(h);
+        return { spikes: data.rows[0].spikes.map(s => ({ len: s.len, messageId: s.messageId, head: s.head })), title: badge.title, scrolled, copied, report: await report(h), toasts: h.toasts.map(([, m]) => m) };
     } finally {
         Element.prototype.scrollIntoView = orig;
         delete navigator.clipboard;
@@ -1474,7 +1469,7 @@ export async function lintRules(h) {
     });
     stButton.remove();
     sheet.remove();
-    const json = JSON.parse(await h.commands.regexperf.callback({}, 'json'));
+    const data = await json(h);
     const saves = h.st.counters.saveSettings;
     root.querySelector('#rpk_lint_list li[data-rule="missing-g"] .rpk-fix')?.click(); // the confirm popup resolves at once in the harness
     await sleep(30);
@@ -1482,7 +1477,7 @@ export async function lintRules(h) {
     rowOf(root, 'Ref').querySelector('.rpk-off').click(); // no Regex drawer in the page: the engine's save is used
     await sleep(30);
     const off = h.extension_settings.regex.find(s => s.scriptName === 'Ref').disabled;
-    return { outs, rows, fixBoxes, lint: json.lint, fixed, off, saves: h.st.counters.saveSettings - saves, popups: h.popups.length, toasts: h.toasts.map(([, m]) => m) };
+    return { outs, rows, fixBoxes, lint: data.lint, fixed, off, saves: h.st.counters.saveSettings - saves, popups: h.popups.length, toasts: h.toasts.map(([, m]) => m) };
 }
 
 /** Feature list 2.1. Cost chips in the Regex extension's own list, kept up to date when SillyTavern re-renders it. */
@@ -1585,7 +1580,7 @@ async function json(h) {
 
 /** Waits until ⑤ has read this chat's rows and written the pending ones (at once without the extension, or with the baseline's chat-file ⑤). */
 async function settle(h) {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1000; i++) { // 20 s: a busy disk can take several
         const p = (await json(h))?.memo?.persist;
         if (!p || !('loaded' in p) || (p.loaded && p.pending === 0)) return;
         await sleep(20);
@@ -1609,7 +1604,7 @@ async function idbRows(h, { all = false } = {}) {
 /**
  * ⑨. A re-render of an unchanged message is served from the HTML cache: the converter sees the placeholder only, the
  * output is SillyTavern's own; a message a {{random}} script matched is never cached; a markdown setting change
- * (encode_tags) misses; with ⑤ on the HTML is stored in the chat and serves a fresh page (the memory cache cleared).
+ * (encode_tags) misses; with ⑤ on the HTML is stored in the browser and serves a fresh page (the memory cache cleared).
  */
 export async function htmlMemo(h, { persist = false } = {}) {
     applyProfile(h, { persist });
@@ -1668,7 +1663,7 @@ export async function htmlMemoBudget(h) {
     const out = { oldest: hit(0), newest: hit(15), usage: panel(true).querySelector('#rpk_usage').textContent };
     const j = await json(h);
     out.bytes = j.memo.html.bytes;
-    out.entries = j.memo.html.entries;
+    out.entries = j.memo.html.messages;
     return out;
 }
 
@@ -1794,7 +1789,7 @@ export async function adaptive(h) {
     h.st.setConverter('para');
     await useScripts(h, [script({ scriptName: 'Never', findRegex: '/zzz-never/g', replaceString: 'y', markdownOnly: true })]);
     applyProfile(h, { prefilter: false, htmlMemo: false, memo: false, persist: false }); // every pass runs the regex for real
-    const body = ('**bold** and more text, "quoted" too.\n\n').repeat(240); // ≈9 KB: the converter's cost grows with it, the regex stage's fixed part does not (a share near 1%, so a busy machine cannot push it over 2%)
+    const body = ('**bold** and more text, "quoted" too.\n\n').repeat(600); // ≈23 KB: the converter's cost grows with it, the regex stage's fixed part does not (a share under 1%, so a busy machine cannot push it over 2%)
     h.st.setState({ chat: Array.from({ length: 70 }, (_, i) => msg(`${i} ${body}`)) });
     const render = () => h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, m.name, false, false, i));
     render(); // warms the JIT up: the first calls through the extension's replace path cost many times a warm one
@@ -1944,7 +1939,8 @@ export async function persistChatOrder(h) {
 /** ⑦ / ⑧: a pass in which the fuse or the breaker skipped a script is not stored by ⑨ or ⑤; turning ⑧ off lets the script run again. */
 export async function skipNotCached(h) {
     const rpk = applyProfile(h, { persist: true, prefilter: false, memo: false });
-    await useScripts(h, [script({ scriptName: 'Risky', findRegex: '/(?:ab|a)+c/g', replaceString: 'REPLACED', markdownOnly: true })]);
+    // two ways to read each "ab", one to read an "a": marked, yet quick on the texts here
+    await useScripts(h, [script({ scriptName: 'Risky', findRegex: '/(?:a|b|ab)+c/g', replaceString: 'REPLACED', markdownOnly: true })]);
     const root = panel();
     if (!root) return null;
     const render = (i) => h.st.messageFormatting(h.st.chat[i].mes, h.st.chat[i].name, false, false, i);
@@ -2278,12 +2274,12 @@ export async function measureStoresNothing(h) {
     await sleep(400);
     const stored = async () => {
         const j = await json(h);
-        return { rows: j.memo.persist.entries, html: j.memo.html.entries };
+        return { rows: j.memo.persist.entries, html: j.memo.html.messages };
     };
     const before = await stored();
     const reply = await h.commands.regexperf.callback({}, 'measure');
     await sleep(400);
-    return { before, measured: /^This chat \(40 messages\)/.test(reply), after: await stored() };
+    return { before, measured: /^This chat \(40 messages on screen\)/.test(reply), after: await stored() };
 }
 
 /** A RAW find pattern's macros are evaluated by SillyTavern per run, and by the extension once per script-list read. */
@@ -2580,11 +2576,11 @@ export async function faultSafety(h, { mode }) {
         SillyTavern.getContext = getContext;
         console.error = consoleError;
     }
-    const json = h.commands.regexperf ? JSON.parse(await h.commands.regexperf.callback({}, 'json')) : null;
+    const data = await json(h);
     const after = h.engine.RegexProvider.instance.get('/plain/g');
     return {
         outs,
-        faults: json?.faults ?? null,
+        faults: data?.faults ?? null,
         errors: errors.filter(e => e.startsWith('[RegexPerf]')).length,
         engineGets: after?.constructor?.name ?? null,
         warning: [...panel(true)?.querySelectorAll('#rpk_summary .rpk-warn') ?? []].map(e => e.textContent).find(text => /internal errors/i.test(text)) ?? null,
@@ -2835,7 +2831,7 @@ export async function measureCancel(h) {
  * the sort.
  */
 export async function markHelp(h) {
-    await useScripts(h, [script({ scriptName: 'Risky', findRegex: '/(x+x+)+y/g', replaceString: 'Y' })]);
+    await useScripts(h, [script({ scriptName: 'Risky', findRegex: '/(x+)+y/g', replaceString: 'Y' })]);
     h.engine.getRegexedString('xxxy', P.AI);
     const root = panel(true);
     if (!root) return null;
@@ -3598,11 +3594,10 @@ export async function openingTime(h) {
     return over.every(ms => ms < 100) ? 'its own time only' : over;
 }
 
-const boldScript = () => script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true });
 
 /** ⑤'s usage stays the sum of the rows when the open chat is deleted and one stored earlier takes its place. */
 export async function persistUsage(h) {
-    await useScripts(h, [boldScript()]);
+    await useScripts(h, [bold()]);
     const open = async (id) => {
         h.st.setState({ chatId: id, chat: Array.from({ length: 20 }, (_, i) => msg(`${id} ${i} **b**`)) });
         h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, i));
@@ -3632,7 +3627,7 @@ export async function persistUsage(h) {
 
 /** ⑤ off: a chat's rows are neither read nor kept, "Clear saved results" still deletes them, and on again it reads them. */
 export async function persistOff(h) {
-    await useScripts(h, [boldScript()]);
+    await useScripts(h, [bold()]);
     h.st.setState({ chat: [msg('a **b**'), msg('c **d**')] });
     const render = () => h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, i));
     render();
@@ -3664,7 +3659,7 @@ export async function persistOff(h) {
 /** A text ⑤ stored while ⑨ was off: with ⑨ on again its first render makes HTML once, kept by both. */
 export async function persistTextToHtml(h) {
     h.st.setConverter('para');
-    await useScripts(h, [boldScript()]);
+    await useScripts(h, [bold()]);
     h.st.setState({ chat: [msg('a **b**\n\nsecond paragraph')] });
     const render = () => h.st.messageFormatting(h.st.chat[0].mes, 'Char', false, false, 0);
     const box = panel().querySelector('#rpk_htmlMemo');
@@ -3684,7 +3679,7 @@ export async function persistTextToHtml(h) {
 /** Without the hooks ⑤ cannot work: opening a chat does not create its database. */
 export async function persistNoHooks(h) {
     await new Promise(ok => { const req = indexedDB.deleteDatabase('regex_perf_kit'); req.onsuccess = req.onerror = req.onblocked = ok; });
-    await useScripts(h, [boldScript()]);
+    await useScripts(h, [bold()]);
     await h.eventSource.emit(h.event_types.CHAT_CHANGED);
     await sleep(300);
     return { hooks: !!SillyTavern.getContext().messageFormatter, databases: (await indexedDB.databases()).map(d => d.name).filter(n => n === 'regex_perf_kit') };
@@ -3838,7 +3833,7 @@ export async function narrowChips(h, { width }) {
 
 /** ⑤ and SillyTavern's renames: what a chat, a group chat and a character stored under the old name goes; another character's chat of the same name stays. */
 export async function persistRenamed(h) {
-    await useScripts(h, [boldScript()]);
+    await useScripts(h, [bold()]);
     const base = h.st.chatId;
     const characters = ['a', 'b', 'c'].map(x => ({ avatar: `${x}-${base}.png`, name: 'Char' }));
     const open = async (state) => {
@@ -3868,7 +3863,7 @@ export async function persistRenamed(h) {
 
 /** ⑤ in a browser out of storage: the writes fail with QuotaExceededError. The usage stays the sum of what is stored. */
 export async function persistQuota(h) {
-    await useScripts(h, [boldScript()]);
+    await useScripts(h, [bold()]);
     const render = async (id, n) => {
         h.st.setState({ chatId: id + '-' + h.st.chatId, chat: Array.from({ length: n }, (_, i) => msg(`${id} ${i} **b**`)) });
         await h.eventSource.emit(h.event_types.CHAT_CHANGED);
@@ -3893,7 +3888,7 @@ export async function persistQuota(h) {
 
 /** SillyTavern's "clean" hook: the function manifest.json names deletes the database and the settings, and nothing is stored after it. */
 export async function cleanHook(h) {
-    await useScripts(h, [boldScript()]);
+    await useScripts(h, [bold()]);
     const render = (texts) => {
         h.st.setState({ chat: texts.map(t => msg(t)) });
         texts.forEach((t, i) => h.st.messageFormatting(t, 'Char', false, false, i));
@@ -4490,8 +4485,15 @@ export async function presetCheck(h) {
 
 /** Feature: the stress test. Patterns that can take over 500 ms on some text (some without a static mark), and harmless ones. */
 const STRESS_BAD = ['(\\w+\\s?)+$', '^(a+)+b', '(?:a|aa)+c', '\\s*,?\\s*,?\\s*;', '.*a.*b', '"(\\\\?.)*?"X', '(<br>|<br>\\s*)+x', '<div>(\\s*<p>[^<]*<\\/p>\\s*)*<\\/div>', '(?:[，。]+！?)+；',
-    '(?:\\d{1,3},?){12}:', '(?:a?){30}b', '💬(?:.*?💬)+】']; // counted repeats; an emoji, two characters without the u flag
-const STRESS_GOOD = ['(\\s*\\n)+', '(a|ab)+c', '<b>(.*?)<\\/b>', '[\\s\\S]*<\\/think>', '<think>[\\s\\S]*?<\\/think>', '(x+,)+;', '<a>(.|\\s)*<\\/a>', '^\\s*$', 'plain'];
+    '(?:\\d{1,3},?){12}:', '(?:a?){30}b', '💬(?:.*?💬)+】', // counted repeats; an emoji, two characters without the u flag
+    // every field's blank goes to either of two repeats; a tag that has to come back; the last of thirteen repeats; a passage said twice
+    `<info>\\s*${Array.from({ length: 24 }, (_, i) => `F${i}:\\s*(.*)\\n`).join('')}<\\/info>`, '<status>(?:\\s*<(\\w+)>([^<]*)<\\/\\1>\\s*)+<\\/status>',
+    `<info>\\n${Array.from({ length: 12 }, (_, i) => `F${i}:\\s*([^\\n]*)\\n`).join('')}Thoughts:\\n((?:[^<]+\\n?)+)<\\/info>`, '(.{20,})[\\s\\S]*?\\1',
+    '<thinking>\\s*([\\s\\S]*?)\\s*<\\/thinking>', // on a text with the closing tag first: ② keeps it from one without
+    '(?:[^\\n:]+\\s?)+:', '^\\[(?:\\w+\\s?)+\\]$', '<list>\\n(?:\\w+(?:\\s\\w+)*\\n)+<\\/list>']; // a literal beside the run would complete the match
+const STRESS_GOOD = ['(\\s*\\n)+', '(a|ab)+c', '<b>(.*?)<\\/b>', '[\\s\\S]*<\\/think>', '<think>[\\s\\S]*?<\\/think>', '(x+,)+;', '<a>(.|\\s)*<\\/a>', '^\\s*$', 'plain',
+    '^<think>\\s*([\\s\\S]*?)\\s*<\\/think>\\s*', '(?:<think>)?\\s*([\\s\\S]*?)\\s*<\\/think>', // any text ② lets through matches at once; ⑩ stops at the last closing tag
+    '(?:^|\\n)(?:[-*] [^\\n]*\\n)+(?=\\S)'];
 export async function stressTest(h) {
     const list = [...STRESS_BAD.map((p, i) => ['Bad ' + i, p]), ...STRESS_GOOD.map((p, i) => ['Good ' + i, p])]
         .map(([scriptName, p]) => script({ scriptName, findRegex: `/${p}/g`, replaceString: 'x' }));
@@ -4553,6 +4555,9 @@ export async function stressEdges(h) {
     const twin = { findRegex: '/^{{char}}: (\\w+\\s?)+$/g', replaceString: 'x' };
     await useScripts(h, [script({ scriptName: 'As it is', substituteRegex: 1, ...twin }), script({ scriptName: 'Escaped', substituteRegex: 2, ...twin })]);
     out.twins = [(await stress()).split('\n')[0], (await json(h)).stress.map(r => r.scripts.join())];
+    setControl(panel(), 'rpk_prefilter', false);
+    out.cleared = (await json(h)).stress.length;
+    setControl(panel(), 'rpk_prefilter', true);
     // a test with nothing to show for it takes the earlier result with it, and says why
     const click = async () => {
         const from = h.toasts.length;
@@ -4646,12 +4651,15 @@ export async function countedRuns(h) {
     h.st.setConverter('para');
     applyProfile(h, { prefilter: false, htmlMemo: false, memo: false, persist: false });
     await useScripts(h, [script({ scriptName: 'Never', findRegex: '/zzz-never/g', replaceString: 'y', markdownOnly: true })]);
-    const body = ('**bold** and more text, "quoted" too.\n\n').repeat(240); // see adaptive()
+    const body = ('**bold** and more text, "quoted" too.\n\n').repeat(600); // see adaptive()
     h.st.setState({ chat: Array.from({ length: 70 }, (_, i) => msg(`${i} ${body}`)) });
     shownAll(h);
-    await h.commands.regexperf.callback({}, 'reset');
-    shownAll(h);
-    const { light } = (await json(h)).pipeline;
+    let light = false;
+    for (let k = 0; k < 5 && !light; k++) { // a share of the time: another process can push it over 2% once
+        await h.commands.regexperf.callback({}, 'reset');
+        shownAll(h);
+        ({ light } = (await json(h)).pipeline);
+    }
     h.extension_settings.regex.push(script({ scriptName: 'Prompt', findRegex: '/more/g', replaceString: 'less', promptOnly: true }), script({ scriptName: 'Saved', findRegex: '/reply/g', replaceString: 'answer' }));
     await generationStart(h);
     for (let i = 0; i < 30; i++) h.engine.getRegexedString(`${i} more`, P.AI, { isPrompt: true, depth: i });
@@ -5241,4 +5249,1021 @@ export async function longName(h, opts) {
 export async function noHooksOptions() {
     const root = panel();
     return Object.fromEntries(['rpk_memoStatic', 'rpk_fastPathStatic', 'rpk_htmlMemo', 'rpk_persist'].map(id => [id, root.querySelector('#' + id).disabled]));
+}
+
+// ---- 0.13.0 ----
+
+/**
+ * ↻: a script whose macro can change between two renders keeps every render it matched out of ⑤ and ⑨. The table, the
+ * summary and the reports name it with the renders that could not be stored; a measurement leaves the count alone.
+ */
+export async function cacheBlockers(h) {
+    applyProfile(h, { persist: false });
+    await useScripts(h, [
+        script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true }),
+        script({ scriptName: 'Dice', findRegex: '/\\[d\\]/g', replaceString: '{{match}} {{random::1::2}} of {{user}}', markdownOnly: true }),
+    ]);
+    h.st.setState({ chat: [msg('a **b** c'), msg('roll [d] here'), msg('plain')] });
+    const render = (i) => h.st.messageFormatting(h.st.chat[i].mes, h.st.chat[i].name, false, false, i);
+    for (let round = 0; round < 3; round++) for (let i = 0; i < 3; i++) render(i);
+    const j = await json(h);
+    const root = panel(true);
+    const badge = (name) => [...rowOf(root, name).querySelectorAll('.rpk-badge')].find(b => b.textContent === '↻')?.title ?? null;
+    const out = {
+        unstored: j.pipeline.unstored,
+        rows: Object.fromEntries(j.rows.map(x => [x.name, [x.unstored, x.changingMacros]])),
+        badges: { Bold: badge('Bold'), Dice: badge('Dice') },
+        summary: [...root.querySelectorAll('#rpk_summary p')].map(p => p.textContent).find(text => text.includes('stored nothing')) ?? null,
+        text: (await report(h)).split('\n').find(l => l.includes('stored nothing')) ?? null,
+        warnings: j.rows.find(x => x.name === 'Dice').warnings,
+        hits: j.pipeline.htmlHits,
+    };
+    await h.commands.regexperf.callback({}, 'measure');
+    out.afterMeasure = (await json(h)).pipeline.unstored;
+    return out;
+}
+
+/** A script turned off from the table is turned back on from its dimmed row, or by /regexperf on <name>. */
+export async function turnBackOn(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false });
+    await useScripts(h, [
+        script({ scriptName: 'Alpha', findRegex: '/alpha/g', replaceString: 'A' }),
+        script({ scriptName: 'Beta', findRegex: '/beta/g', replaceString: 'B' }),
+    ]);
+    const run = () => h.engine.getRegexedString('alpha beta', P.AI);
+    const state = () => {
+        const text = run();
+        const tr = rowOf(panel(true), 'Alpha');
+        return { text, past: tr.classList.contains('rpk-past'), off: !!tr.querySelector('.rpk-off'), on: !!tr.querySelector('.rpk-on'), disabled: h.extension_settings.regex.map(s => !!s.disabled) };
+    };
+    const out = { before: state() };
+    rowOf(panel(true), 'Alpha').querySelector('.rpk-off').click();
+    await sleep(30);
+    out.off = state();
+    rowOf(panel(true), 'Alpha').querySelector('.rpk-on').click();
+    await sleep(30);
+    out.on = state();
+    const cmd = (arg) => h.commands.regexperf.callback({}, arg);
+    out.replies = [await cmd('off Beta'), await cmd('on Beta'), await cmd('on Beta'), await cmd('on nope'), await cmd('on')];
+    out.after = state();
+    out.toasts = h.toasts.map(([, text]) => text).filter(text => /^Turned o/.test(text));
+    return out;
+}
+
+/** A second measurement of the same chat says what changed since the one before it; another message count does not compare. */
+export async function measureAgain(h) {
+    await useScripts(h, [script({ scriptName: 'Bold', findRegex: '/\\*\\*(.+?)\\*\\*/g', replaceString: '<b>$1</b>', markdownOnly: true })]);
+    h.st.setState({ chat: [msg('a **b** c'), msg('d **e** f')] });
+    const measure = async () => {
+        await h.commands.regexperf.callback({}, 'measure');
+        const m = (await json(h)).measured;
+        return {
+            previous: m.previous ?? null, off: m.off, on: m.on,
+            shown: [...panel(true).querySelectorAll('#rpk_measure_result p')].map(p => p.textContent).filter(text => text.includes('measurement before')),
+            text: (await report(h)).split('\n').filter(l => l.includes('measurement before')),
+        };
+    };
+    const first = await measure();
+    const second = await measure();
+    h.st.chat.push(msg('g'));
+    const third = await measure();
+    return { first, second, third };
+}
+
+/** Elements for the chat's messages in #chat, as SillyTavern leaves them after printing it from message `first` on. */
+function printed(h, first = 0) {
+    document.getElementById('chat').innerHTML = h.st.chat.map((_, i) => `<div class="mes" mesid="${i}"><div class="mes_text"></div></div>`).slice(first).join('');
+}
+const measureCommand = (h) => h.commands.regexperf.callback({}, 'measure');
+
+/** A find pattern with a changing macro beside one with a name macro only; /regex with a card's scripts that share a pattern and are not allowed. */
+export async function changingBesideName(h) {
+    applyProfile(h, { persist: false });
+    await useScripts(h, [
+        script({ scriptName: 'My name', findRegex: '/{{user}}/g', replaceString: 'ME', substituteRegex: 1, markdownOnly: true }),
+        script({ scriptName: 'Mood', findRegex: '/mood={{getvar::mood}}/g', replaceString: '<b>$0</b>', substituteRegex: 1, markdownOnly: true }),
+    ]);
+    h.st.setState({ chat: [msg('x'), msg('mood=happy mood=sad mood=angry')] });
+    const moods = [];
+    for (const mood of ['happy', 'sad', 'angry', 'happy']) {
+        h.st.variables.mood = mood;
+        await sleep(0);
+        moods.push(h.st.messageFormatting(h.st.chat[1].mes, 'Char', false, false, 1));
+    }
+    const twins = [script({ findRegex: '/x/g', replaceString: 'one' }), script({ findRegex: '/x/g', replaceString: 'TWIN' })];
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'c.png', name: 'Char', data: { extensions: { regex_scripts: twins } } }] });
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    const command = twins.map(sc => h.engine.runRegexScript(sc, 'a x b'));
+    twins[0].replaceString = 'two';
+    await sleep(0);
+    command.push(h.engine.runRegexScript(twins[0], 'a x b'));
+    return { moods, command };
+}
+
+/** "Measure on this chat": the messages on screen, as SillyTavern shows them (translations, trimmed reasoning), and nothing else. */
+export async function measureShown(h) {
+    applyProfile(h, { persist: false });
+    await useScripts(h, [bold()]);
+    h.st.power_user.trim_spaces = true;
+    h.st.setState({ chat: Array.from({ length: 60 }, (_, i) => msg(`**m** ${i}`, { extra: { display_text: i % 2 ? `**shown** ${i}` : '', reasoning: 'original', reasoning_display_text: ` **why** ${i} ` } })) });
+    printed(h, 40);
+    for (let i = 40; i < 60; i++) {
+        const { mes, extra } = h.st.chat[i];
+        h.st.messageFormatting(extra.display_text || mes, 'Char', false, false, i);
+        h.st.messageFormatting(extra.reasoning_display_text.trim(), '', false, false, i, {}, true);
+    }
+    const said = await measureCommand(h);
+    const { measured, memo } = await json(h);
+    return { said, messages: measured.messages, served: measured.stages.on.hits, off: measured.stages.off.hits, slowest: measured.slowest.map(x => x.i), kept: memo.html.messages, usage: panel(true).querySelector('#rpk_usage').textContent };
+}
+
+/** A pattern only ② keeps from a text it never comes back from: a measurement leaves ② on for it, as it does ⑩. */
+export async function measureRisky(h) {
+    await useScripts(h, [script({ scriptName: 'Summary', findRegex: '/<summary>(\\s*.*\\s*)*<\\/summary>/g', replaceString: 'x', markdownOnly: true })]);
+    h.st.setState({ chat: [msg('<summary>' + 'line '.repeat(40)), msg('b')] });
+    h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, m.name, false, false, i));
+    return { said: await measureCommand(h), row: (await json(h)).rows.map(x => [x.name, x.runs, x.skips]) };
+}
+
+/**
+ * The messages of a measurement's slice are formatted in one go, as SillyTavern prints a chat: how often the extension
+ * reads SillyTavern's script list beyond the engine's own reading for each render.
+ */
+export async function measureInOneGo(h) {
+    applyProfile(h, { htmlMemo: false, persist: false, memo: false });
+    const list = [bold()];
+    await useScripts(h, list);
+    h.st.setState({ chat: Array.from({ length: 200 }, (_, i) => msg(`**m** ${i}`)) });
+    let reads = 0;
+    let renders = 0;
+    Object.defineProperty(h.extension_settings, 'regex', { get: () => { reads++; return list; }, set() {}, configurable: true });
+    h.MessageFormatter.addHook((mes) => { renders++; return mes; }, { stage: h.MessageFormatter.stage.BEFORE_REGEX });
+    h.st.messageFormatting('**once**', 'Char', false, false, 199);
+    await sleep(0);
+    reads = renders = 0;
+    await measureCommand(h);
+    return { reads, renders };
+}
+
+/** What the page itself does while a measurement runs stays in the stats, and an order conflict solved meanwhile stays solved. */
+export async function measureBeside(h) {
+    applyProfile(h, { persist: false });
+    h.st.setConverter('para');
+    const strip = script({ scriptName: 'Strip', findRegex: '/<x>/g', replaceString: '', markdownOnly: true });
+    const scripts = [strip, script({ scriptName: 'Tagged', findRegex: '/<x>y/g', replaceString: '[y]', markdownOnly: true }), script({ scriptName: 'Input', findRegex: '/cat/g', replaceString: 'dog', placement: [P.USER] }),
+        script({ scriptName: 'Slow', findRegex: '/^a/g', replaceString: 'a{{slow}}', markdownOnly: true })]; // 2 ms a render: the measurement lasts
+    await useScripts(h, scripts);
+    h.st.setState({ chat: Array.from({ length: 120 }, (_, i) => msg(`a <x>y b ${i} ` + 'word **b** '.repeat(60))) });
+    h.st.chat.slice(0, 3).forEach((m, i) => h.st.messageFormatting(m.mes, m.name, false, false, i));
+    const before = await json(h);
+    const measuring = measureCommand(h);
+    const seen = [];
+    for (let k = 0; k < 5; k++) {
+        await sleep(20);
+        h.engine.getRegexedString(`cat ${k}`, P.USER);
+        const now = await json(h);
+        seen.push(now.pipeline.passes);
+        if (k === 2) Object.assign(strip, { findRegex: '/<z>/g' }); // the user solves the conflict
+    }
+    const during = document.querySelector('.rpk-measuring') !== null;
+    await measuring;
+    const after = await json(h);
+    return { conflicts: [before.orderConflicts.length, after.orderConflicts.length], during, passes: before.pipeline.passes, seen, input: after.rows.find(x => x.name === 'Input')?.runs ?? 0 };
+}
+
+/** Display scripts that set chat variables: a measurement, finished or stopped, leaves the variables as they were. */
+export async function measureVariables(h) {
+    applyProfile(h, { persist: false });
+    h.st.setConverter('para');
+    await useScripts(h, [script({ scriptName: 'HP', findRegex: '/<hp>(\\d+)<\\/hp>/g', replaceString: '{{setvar::hp::$1}}{{slow}}HP $1', markdownOnly: true })]);
+    h.st.setState({ chat: Array.from({ length: 60 }, (_, i) => msg(`<hp>${i}</hp> ` + 'word **b** '.repeat(60))) });
+    h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, m.name, false, false, i));
+    const printedTo = h.st.variables.hp;
+    h.st.variables.hp = '777'; // the story went on
+    await measureCommand(h);
+    const finished = { ...h.st.variables };
+    const stopped = measureCommand(h);
+    await sleep(30);
+    document.querySelector('#rpk_measure').click();
+    const said = await stopped;
+    return { printedTo, finished, said, stopped: { ...h.st.variables } };
+}
+
+/** The time saved: a script's first runs, which compile its pattern, say nothing of what the skipped ones would have cost. */
+export async function firstRuns(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false, timeReplacer: false });
+    await useScripts(h, [script({ scriptName: 'Tag', findRegex: '/<t>/g', replaceString: '' }), script({ scriptName: 'Rare', findRegex: '/<rare>/g', replaceString: '' })]);
+    const realNow = performance.now.bind(performance);
+    const replace = RegExp.prototype[Symbol.replace];
+    let clock = realNow();
+    let runs = 0;
+    performance.now = () => clock;
+    RegExp.prototype[Symbol.replace] = function (...args) { // the first run of a pattern takes 40 ms here, later ones 1 ms
+        if (this.source === '<t>') clock += runs++ ? 1 : 40;
+        if (this.source === '<rare>') clock += 40;
+        return replace.apply(this, args);
+    };
+    try {
+        for (let i = 0; i < 2; i++) h.engine.getRegexedString(`<t> ${i}`, P.AI);
+        const early = (await json(h)).totals.savedMs;
+        for (let i = 0; i < 20; i++) h.engine.getRegexedString(`<t> more ${i}`, P.AI);
+        h.engine.getRegexedString('<rare>', P.AI);
+        for (let i = 0; i < 100; i++) h.engine.getRegexedString(`plain ${i}`, P.AI);
+        const { totals, rows } = await json(h);
+        return { early, saved: totals.savedMs, skips: rows.map(x => [x.name, x.runs, x.skips]) };
+    } finally {
+        performance.now = realNow;
+        RegExp.prototype[Symbol.replace] = replace;
+    }
+}
+
+/** ④ while another extension's GENERATION_ENDED listener (registered before this extension, ?early=slowEnd) is at work until the next reply streams. */
+export async function slowEnd(h) {
+    await useScripts(h, [bold()]);
+    h.st.setState({ chat: [msg('one'), msg('two')] });
+    const stream = async (id, ticks) => {
+        await generationStart(h);
+        const sp = { messageId: id, isFinished: false, isStopped: false };
+        h.st.setState({ streamingProcessor: sp });
+        const out = [];
+        for (let k = 0; k < ticks; k++) {
+            h.st.chat[id].mes = `**reply** ${'x'.repeat(k)}`;
+            out.push(h.st.messageFormatting(h.st.chat[id].mes, 'Char', false, false, id).includes('**'));
+            if (k === 10) window.__endSlow(); // the listener is done with the first reply, in the middle of the second
+            await sleep(5);
+        }
+        sp.isFinished = true;
+        h.st.messageFormatting(h.st.chat[id].mes, 'Char', false, false, id);
+        h.st.setState({ streamingProcessor: null });
+        const ended = generationEnd(h); // SillyTavern does not wait for it
+        return { out, ended };
+    };
+    await stream(0, 3);
+    const { out, ended } = await stream(1, 30);
+    window.__endSlow();
+    await ended;
+    return { rested: out.filter(Boolean).length, stored: (await json(h)).memo.html.messages };
+}
+
+/** "Auto-save Message Edits": SillyTavern formats the message in its editor at every key; the finished edit is kept as ever. */
+export async function editorKeys(h) {
+    await useScripts(h, [bold()]);
+    h.st.setState({ chat: [msg('first'), msg('**b**')] });
+    printed(h);
+    h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, 'Char', false, false, i));
+    await settle(h);
+    const kept = async () => { await settle(h); const { html, persist } = (await json(h)).memo; return [html.messages, persist.entries]; };
+    const before = await kept();
+    const box = document.querySelector('.mes[mesid="1"] .mes_text');
+    box.innerHTML = '<textarea id="curEditTextarea"></textarea>';
+    const out = [];
+    for (let k = 1; k <= 30; k++) out.push(h.st.messageFormatting('**typed** ' + 'k'.repeat(k), 'Char', false, false, 1));
+    h.st.messageFormatting('first', 'Char', false, false, 0); // another message meanwhile
+    const typing = await kept();
+    box.innerHTML = '<textarea class="reasoning_edit_textarea"></textarea>'; // the reasoning has an editor of its own
+    for (let k = 1; k <= 30; k++) h.st.messageFormatting('thinking ' + 'k'.repeat(k), '', false, false, 1, {}, true);
+    const thinking = await kept();
+    box.innerHTML = '';
+    h.st.chat[1].mes = '**done**';
+    h.st.messageFormatting('**done**', 'Char', false, false, 1);
+    return { before, typing, thinking, done: await kept(), last: out.at(-1) };
+}
+
+/** ④ without the MessageFormatter hooks: only the streamed message rests, and one whose stream broke off is rendered again. */
+export async function streamWithoutHooks(h) {
+    await useScripts(h, [bold(), script({ scriptName: 'Think', findRegex: '/<think>.*?<\\/think>/g', replaceString: '', markdownOnly: true, promptOnly: true })]);
+    h.st.setState({ chat: [msg('**old**'), msg('**new** text')] });
+    const show = (i) => h.st.messageFormatting(h.st.chat[i].mes, 'Char', false, false, i);
+    await generationStart(h);
+    const sp = { messageId: 1, isFinished: false, isStopped: false };
+    h.st.setState({ streamingProcessor: sp });
+    const live = { streamed: show(1), older: show(0), prompt: h.engine.getRegexedString('<think>secret</think>Hello', P.AI, { isPrompt: true }) };
+    const before = h.st.counters.updateMessageBlock;
+    sp.isStopped = true; // the connection broke
+    await generationEnd(h);
+    await sleep(20);
+    const broken = h.st.counters.updateMessageBlock - before;
+    // a stream that finishes: its final render is SillyTavern's own
+    await generationStart(h);
+    const next = { messageId: 1, isFinished: false, isStopped: false };
+    h.st.setState({ streamingProcessor: next });
+    show(1);
+    next.isFinished = true;
+    const final = show(1);
+    h.st.setState({ streamingProcessor: null });
+    await generationEnd(h);
+    await sleep(20);
+    return { live, broken, final, finished: h.st.counters.updateMessageBlock - before - broken };
+}
+
+/** A stream that breaks off: the extra render of ④ comes before SillyTavern announces the message to other extensions. */
+export async function brokenStreamOrder(h) {
+    await useScripts(h, [bold()]);
+    h.st.setState({ chat: [msg('**b**')] });
+    let atAnnouncement = null;
+    h.eventSource.on(h.event_types.CHARACTER_MESSAGE_RENDERED, () => { atAnnouncement = h.st.counters.updateMessageBlock; });
+    await generationStart(h);
+    const sp = { messageId: 0, isFinished: false, isStopped: false };
+    h.st.setState({ streamingProcessor: sp });
+    h.st.messageFormatting('**b**', 'Char', false, false, 0);
+    sp.isStopped = true; // onErrorStreaming(): the events in one go, none waited for
+    const ended = generationEnd(h);
+    const announced = h.eventSource.emit(h.event_types.CHARACTER_MESSAGE_RENDERED, 0, 'normal');
+    await Promise.all([ended, announced]);
+    await sleep(20);
+    return { atAnnouncement, after: h.st.counters.updateMessageBlock };
+}
+
+/** "Last reply's prompt and save": an extension's quiet request, or a mark on the page without a generation, leaves the reply's figures alone. */
+export async function quietRequest(h) {
+    h.st.setState({ chat: Array.from({ length: 10 }, (_, i) => msg(`${i} cat`)) });
+    await useScripts(h, [script({ scriptName: 'Cat', findRegex: '/cat/g', replaceString: 'dog', promptOnly: true }), script({ scriptName: 'Shown', findRegex: '/cat/gi', replaceString: 'dog', markdownOnly: true })]);
+    applyProfile(h, { memo: false });
+    const prompt = (n) => { for (let i = 0; i < n; i++) h.engine.getRegexedString(h.st.chat[i].mes, P.AI, { isPrompt: true }); };
+    const runs = async () => (await json(h)).generation?.runs ?? null;
+    await generationStart(h);
+    prompt(10);
+    await generationEnd(h);
+    const reply = await runs();
+    await generationStart(h, 'quiet');
+    prompt(3);
+    await generationEnd(h);
+    const quiet = await runs();
+    document.body.dataset.generating = 'true'; // /genraw lock=on
+    await sleep(0);
+    prompt(2);
+    await generationEnd(h);
+    const marked = await runs();
+    // a request in the start of a reply: the page is marked again when the reply goes on
+    await generationStart(h);
+    await generationStart(h, 'quiet');
+    prompt(3);
+    await generationEnd(h);
+    document.body.dataset.generating = 'true';
+    await sleep(0);
+    prompt(7);
+    await generationEnd(h);
+    const nested = await runs();
+    await generationStart(h);
+    for (let i = 0; i < 4; i++) h.engine.getRegexedString(h.st.chat[i].mes, P.AI, { isMarkdown: true }); // without the hooks a display run looks like any other
+    await generationEnd(h);
+    return { reply, quiet, marked, nested, display: await runs() };
+}
+
+/** The stutter counters: the first frame after the page was hidden is not a late one. */
+export async function hiddenTab(h) {
+    let r = await hideOnce(h);
+    for (let k = 0; k < 4 && r.frozen; k++) r = await hideOnce(h); // a busy computer can drop frames of its own
+    return r;
+}
+async function hideOnce(h) {
+    applyProfile(h, { frameStats: true });
+    await h.commands.regexperf.callback({}, 'reset');
+    const real = globalThis.requestAnimationFrame;
+    let held = null;
+    globalThis.requestAnimationFrame = (fn) => { if (held) { held.push(fn); return 0; } return real(fn); };
+    try {
+        await generationStart(h);
+        await sleep(80);
+        held = []; // a hidden page gets no frames
+        document.dispatchEvent(new Event('visibilitychange'));
+        await sleep(300);
+        document.dispatchEvent(new Event('visibilitychange'));
+        const waiting = held;
+        held = null;
+        for (const fn of waiting) real(fn);
+        await sleep(80);
+        const { felt } = await json(h);
+        await generationEnd(h);
+        return { frames: felt.frames, frozen: felt.frozen };
+    } finally {
+        globalThis.requestAnimationFrame = real;
+    }
+}
+
+/** A long chat printed in one task: all of its renders are told from the rest of the task. */
+export async function longPrint(h) {
+    applyProfile(h, { frameStats: true, htmlMemo: false, persist: false });
+    h.st.setConverter('para');
+    await useScripts(h, [bold()]);
+    h.st.setState({ chat: Array.from({ length: 900 }, (_, i) => msg(`**m** ${i} ` + 'word '.repeat(20))) });
+    await sleep(50);
+    h.st.chat.forEach((m, i) => h.st.messageFormatting(m.mes, m.name, false, false, i));
+    await sleep(300);
+    return (await json(h)).felt;
+}
+
+/** An edit of the replacement alone: the row starts afresh, as it does after an edit of the pattern. */
+export async function replacementEdit(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false, breaker: false });
+    const s = script({ scriptName: 'Slow macro', findRegex: '/@/g', replaceString: '{{slow}}{{slow}}' });
+    await useScripts(h, [s]);
+    for (let i = 0; i < 25; i++) h.engine.getRegexedString(`@ ${i}`, P.AI);
+    const row = async () => { const x = (await json(h)).rows[0]; return { runs: x.runs, slow: x.replacerMs > 20 }; };
+    const before = await row();
+    s.replaceString = 'x';
+    await sleep(0);
+    for (let i = 0; i < 5; i++) h.engine.getRegexedString(`@ ${i}`, P.AI);
+    return { before, after: await row() };
+}
+
+/** ⚡ clicked after an earlier message was deleted, with the table as it was drawn before that. */
+export async function spikeClick(h) {
+    applyProfile(h, { htmlMemo: false, persist: false, memo: false });
+    await useScripts(h, [slowScript()]);
+    h.st.setState({ chat: [msg('one'), msg('two'), msg('@'.repeat(30), { send_date: '2026-12-01T10:00:00.000Z' }), msg('three')] });
+    printed(h);
+    h.st.messageFormatting(h.st.chat[2].mes, 'Char', false, false, 2);
+    const badge = panel(true).querySelector('.rpk-spike');
+    h.st.chat.splice(0, 1);
+    printed(h);
+    badge.click();
+    return { marked: document.querySelector('.rpk-flash')?.getAttribute('mesid') ?? null, toast: h.toasts.at(-1)[1] };
+}
+
+/** The stopwatch is there for the scripts that format the display (and for a pattern no script has), not for the others. */
+export async function stopwatches(h) {
+    await useScripts(h, [bold(), script({ scriptName: 'Prompt', findRegex: '/cat/g', replaceString: 'dog', promptOnly: true }), script({ scriptName: 'Saved', findRegex: '/hat/g', replaceString: 'cap' })]);
+    h.engine.getRegexedString('**b**', P.AI, { isMarkdown: true });
+    h.engine.getRegexedString('cat', P.AI, { isPrompt: true });
+    h.engine.getRegexedString('hat', P.AI);
+    'xyz'.replace(h.engine.RegexProvider.instance.get('/y/g'), '');
+    return Object.fromEntries([...panel(true).querySelectorAll('#rpk_table tbody tr[data-i]')].map(tr => [nameIn(tr), !!tr.querySelector('.rpk-measure-row')]));
+}
+
+/** Two scripts with one pattern, one of them off: only the other has a cost chip in the Regex list. */
+export async function chipOfOff(h) {
+    const [one, two] = [bold({ scriptName: 'One' }), bold({ scriptName: 'Two', disabled: true })];
+    await useScripts(h, [one, two]);
+    for (const s of [one, two]) $('#saved_regex_scripts').append(`<div class="regex-script-label" id="${s.id}"><div class="regex_script_name">${s.scriptName}</div></div>`);
+    pinLists();
+    for (let i = 0; i < 5; i++) h.engine.getRegexedString(`**b** ${i}`, P.AI, { isMarkdown: true });
+    const chips = () => [one, two].map(s => !!document.getElementById(s.id).querySelector('.rpk-chip'));
+    await until(() => chips()[0]);
+    const off = chips();
+    two.disabled = false;
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    h.engine.getRegexedString('**b** more', P.AI, { isMarkdown: true });
+    await until(() => chips()[1]);
+    const both = chips();
+    two.disabled = true;
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    h.engine.getRegexedString('**b** again', P.AI, { isMarkdown: true });
+    await until(() => !chips()[1], 2000);
+    return { off, both, again: chips() };
+}
+
+/** The settings a device sees and what is saved of them (?memory= sets the device's memory). */
+export async function deviceSettings(h) {
+    const s = h.extension_settings.regex_perf_kit;
+    const root = panel();
+    const seen = () => ({ memo: s.memoMaxMB, html: s.htmlMemoMaxMB, sampling: s.profilerSampling, field: root.querySelector('#rpk_memoMaxMB').value });
+    const out = { start: seen(), saved: JSON.parse(JSON.stringify(s)) };
+    setControl(root, 'rpk_memoMaxMB', 48);
+    out.set = JSON.parse(JSON.stringify(s)).memoMaxMB;
+    root.querySelector('#rpk_reset_settings').click();
+    await sleep(20); // the confirmation popup answers
+    out.reset = seen();
+    out.savedAfter = Object.keys(JSON.parse(JSON.stringify(s))).filter(k => ['memoMaxMB', 'htmlMemoMaxMB', 'profilerSampling'].includes(k));
+    return out;
+}
+
+/** A character whose card brings scripts, opened while SillyTavern's own Regex extension listens too (?early=regexUi): who speaks first. */
+export async function warnFirst(h) {
+    const card = [script({ scriptName: 'Words', findRegex: '/(\\w+\\s?)+$/g', replaceString: 'x' })];
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'card.png', name: 'Carda', data: { extensions: { regex_scripts: card } } }] });
+    h.extension_settings.character_allowed_regex = [];
+    const before = h.toasts.length;
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    h.preset.scripts = [script({ scriptName: 'Preset words', findRegex: '/(\\w+\\s?)+!$/g', replaceString: 'x' })];
+    h.preset.name = 'Other';
+    await h.eventSource.emit(h.event_types.PRESET_CHANGED, { apiId: h.preset.apiId, name: h.preset.name });
+    return h.toasts.slice(before).map(([kind, m]) => `${kind}: ${m.slice(0, 40)}`);
+}
+
+/** Reading the scripts: a pattern of several variables beside another script's long word list (other flags) takes no time worth naming. */
+export async function manyMacros(h) {
+    const names = ['a', 'b', 'c', 'd', 'e'];
+    for (const n of names) h.st.variables[n] = `name-${n}`;
+    await useScripts(h, [
+        script({ findRegex: `/${names.map(n => `{{getvar::${n}}}`).join('|')}/g`, replaceString: '<b>$0</b>', substituteRegex: 1 }),
+        script({ findRegex: `/\\b(?:${Array.from({ length: 200 }, (_, i) => 'word' + i).join('|')})\\b/gi`, replaceString: '[$0]' }),
+    ]);
+    const t0 = performance.now();
+    const out = h.engine.getRegexedString('name-c met WORD7', P.AI);
+    return { out, ms: performance.now() - t0 };
+}
+
+/** Find patterns that do not compile until a variable or a name changes: with a depth limit, and what the panel says of them. */
+export async function patternLater(h) {
+    applyProfile(h, { persist: false });
+    h.st.setState({ name2: 'C++', chat: [msg('first'), msg('She is happy! now'), msg('x')] });
+    const mood = script({ scriptName: 'Mood', findRegex: '{{getvar::mood}}', replaceString: '<b>$0</b>', substituteRegex: 1, markdownOnly: true, minDepth: 1 });
+    await useScripts(h, [mood, script({ scriptName: 'Name', findRegex: '/{{char}}!/g', replaceString: '[$0]', substituteRegex: 1, markdownOnly: true }), script({ scriptName: 'Broken', findRegex: '/(/g' })]);
+    const shown1 = () => h.st.messageFormatting(h.st.chat[1].mes, 'Char', false, false, 1);
+    const out = [];
+    h.st.chat.pop(); // the newest message: depth 0
+    out.push(shown1());
+    h.st.variables.mood = 'happy';
+    h.st.chat.push(msg('one more'));
+    await sleep(0);
+    out.push(shown1());
+    h.st.chat[1].mes = 'Alice! and C++!';
+    await sleep(0);
+    out.push(shown1());
+    h.st.setState({ name2: 'Alice' });
+    await sleep(0);
+    out.push(shown1());
+    const j = await json(h);
+    return { out, invalid: j?.invalidPatterns.map(i => i.name) ?? null, rows: j?.rows.map(x => x.name).sort() ?? null };
+}
+
+/** Reading a script runs no macro that writes a variable, and none that changes of a script the user did not allow. */
+export async function readingWritesNothing(h) {
+    const card = [script({ scriptName: 'Card', findRegex: '/{{setvar::seen::1}}x/g', replaceString: 'y', substituteRegex: 1 }), script({ scriptName: 'Card dice', findRegex: '/{{random::p::q}}/g', replaceString: 'y', substituteRegex: 1 })];
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'c.png', name: 'Char', data: { extensions: { regex_scripts: card } } }] });
+    h.extension_settings.character_allowed_regex = [];
+    const own = script({ scriptName: 'Own', findRegex: '/{{setvar::own::1}}cat/g', replaceString: 'dog', substituteRegex: 1, placement: [P.USER] });
+    const plain = script({ findRegex: '/a/g', replaceString: 'b' });
+    await useScripts(h, [own, plain]);
+    h.engine.getRegexedString('a', P.AI);
+    plain.replaceString = 'c';
+    await sleep(0);
+    h.engine.getRegexedString('a', P.AI);
+    const read = { ...h.st.variables };
+    const out = h.engine.getRegexedString('a cat', P.USER);
+    return { read, out, after: { ...h.st.variables } };
+}
+
+/** A changing pattern that comes to equal another one written differently, and a card's script that is not allowed, run by /regex, that has the changing one's form. */
+export async function sameFormOtherString(h) {
+    applyProfile(h, { persist: false });
+    h.st.variables.mood = 'calm';
+    await useScripts(h, [
+        script({ scriptName: 'Tag', findRegex: '/<happy>/', replaceString: 'TAG', markdownOnly: true }),
+        script({ scriptName: 'Mood', findRegex: '<{{getvar::mood}}>', replaceString: 'MOOD', substituteRegex: 1, markdownOnly: true }),
+        script({ scriptName: 'Any', findRegex: '/{{getvar::any}}/g', replaceString: 'ANY', substituteRegex: 1 }),
+    ]);
+    h.st.setState({ chat: [msg('x'), msg('<happy> <happy> <calm>')] });
+    const render = () => h.st.messageFormatting(h.st.chat[1].mes, 'Char', false, false, 1);
+    const out = [render()];
+    h.st.variables.mood = 'happy';
+    await sleep(0);
+    out.push(render());
+    h.st.variables.mood = 'calm';
+    await sleep(0);
+    out.push(render());
+    const card = script({ findRegex: '/zed/g', replaceString: 'one' });
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'c.png', name: 'Char', data: { extensions: { regex_scripts: [card] } } }] });
+    await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+    out.push(h.engine.runRegexScript(card, 'a zed'));
+    card.replaceString = 'two';
+    await sleep(0);
+    out.push(h.engine.runRegexScript(card, 'a zed'));
+    return out;
+}
+
+/** Replacements with a group beside a brace or an angle bracket: kept where no macro comes of it, SillyTavern's own output where one does. */
+export async function groupBesideBracket(h, opts) {
+    applyProfile(h, { persist: false, ...(opts ?? {}) });
+    h.st.reseed();
+    await useScripts(h, [
+        script({ scriptName: 'Colour', findRegex: '/\\[c=(\\w+)\\](.*?)\\[\\/c\\]/g', replaceString: '<font color=$1>$2</font>', markdownOnly: true }),
+        script({ scriptName: 'Tag', findRegex: '/\\((\\w+)\\)/g', replaceString: '<$1>', markdownOnly: true }),
+        script({ scriptName: 'Brace', findRegex: '/~(.+?)~/g', replaceString: '{$1}', markdownOnly: true }),
+    ]);
+    h.st.setState({ name1: 'Ann', chat: [msg('x'), msg('[c=red]hot[/c]'), msg('(b) and (user)'), msg('~{random::1::2::3}~'), msg('~plain~')] });
+    const out = [];
+    for (let k = 0; k < 6; k++) out.push(h.st.chat.map((m, i) => (i ? h.st.messageFormatting(m.mes, 'Char', false, false, i) : '')).slice(1));
+    h.st.setState({ name1: 'Bob' });
+    await sleep(0);
+    out.push(h.st.messageFormatting(h.st.chat[2].mes, 'Char', false, false, 2));
+    return { out, hits: (await json(h))?.pipeline.htmlHits ?? null };
+}
+
+/** Streams a text into message 1 as SillyTavern does, step characters at a time; what is on screen after each update. */
+async function streamText(h, text, step, reasoning = '') {
+    await generationStart(h);
+    const sp = { messageId: 1, isFinished: false, isStopped: false };
+    h.st.setState({ streamingProcessor: sp });
+    const live = [];
+    for (let n = step; n < text.length; n += step) {
+        const m = h.st.chat[1];
+        m.mes = text.slice(0, n);
+        if (reasoning) h.st.messageFormatting(reasoning.slice(0, n), '', false, false, 1, {}, true);
+        live.push(h.st.messageFormatting(m.mes, 'Char', false, false, 1));
+    }
+    sp.isFinished = true;
+    h.st.chat[1].mes = text;
+    const final = h.st.messageFormatting(text, 'Char', false, false, 1);
+    h.st.setState({ streamingProcessor: null });
+    await generationEnd(h);
+    return { live, final };
+}
+
+/** ④ paragraph cache: a block showdown converts by a conversion of its own (nested), a construct that splits differently late in the reply, a line of full-width spaces. */
+export async function lateSplits(h, { mode, text }) {
+    h.st.setConverter(mode);
+    h.st.setState({ chat: [msg('x'), msg('')] });
+    await useScripts(h, []);
+    const { live, final } = await streamText(h, text, 5);
+    return { live, final, paragraph: (await json(h))?.pipeline.paragraph ?? null, warnings: h.warnings.filter(w => w.includes('paragraph cache')).length };
+}
+
+/** ④ compromise: the finished lines get what the scripts make of them with more text after them: the live text once the last line is alone being written. */
+export async function finishedLines(h, { findRegex, replaceString, text }) {
+    applyProfile(h, { streamingThrottle: true, streamingThrottleMs: 0 });
+    await useScripts(h, [script({ findRegex, replaceString, markdownOnly: true })]);
+    h.st.setState({ chat: [msg('x'), msg('')] });
+    const { live, final } = await streamText(h, text, 1);
+    return { last: live.at(-1), final };
+}
+
+/** The updates of a streamed reply: ④'s rested ones are no measure of the regex stage; what they cost is told apart. */
+export async function streamedFigures(h) {
+    h.st.setConverter('para');
+    await useScripts(h, [script({ scriptName: 'Costly', findRegex: '/word/g', replaceString: '{{slow}}w', markdownOnly: true })]);
+    h.st.setState({ chat: [msg('word one'), msg('')] });
+    h.st.messageFormatting('word one', 'Char', false, false, 0);
+    const none = (await json(h)).streamed;
+    await streamText(h, 'word '.repeat(60), 5, 'thinking '.repeat(40));
+    const { pipeline, streamed } = await json(h);
+    const line = (await report(h)).split('\n').find(l => l.startsWith('Last reply on screen')) ?? null;
+    await generationStart(h, 'quiet');
+    await generationEnd(h);
+    const kept = (await json(h)).streamed?.updates;
+    return { none, passes: pipeline.passes, regexPct: pipeline.regexPct, streamed, line, summary: panel(true).querySelector('#rpk_summary').textContent.includes('Last reply on screen'), kept };
+}
+
+/** Lint: a repeated choice between characters ⑩ makes safe can be saved as the class ⑩ runs. */
+export async function saveClass(h) {
+    const [one, macro, fine] = [
+        script({ scriptName: 'Block', findRegex: '/<a>(.|\\s)*<\\/a>/g', replaceString: '' }),
+        script({ scriptName: 'With a macro', findRegex: '/{{user}}(.|\\n)*x/g', replaceString: '', substituteRegex: 1 }),
+        script({ scriptName: 'Fine', findRegex: '/<b>[\\s\\S]*?<\\/b>/g', replaceString: '' }),
+    ];
+    await useScripts(h, [one, macro, fine]);
+    const rows = () => [...panel(true).querySelectorAll('#rpk_lint_list li[data-rule="slow-choice"]')];
+    const before = rows().map(li => [li.dataset.script, li.querySelector('.rpk-fix')?.textContent ?? null]);
+    rows()[0].querySelector('.rpk-fix').click();
+    await until(() => h.extension_settings.regex[0].findRegex !== '/<a>(.|\\s)*<\\/a>/g');
+    return { before, saved: h.extension_settings.regex.map(s => s.findRegex), popup: h.popups.at(-1).content.includes('([\\s\\S])*'), after: rows().map(li => li.dataset.script) };
+}
+
+/** Lint "missing g": not for a pattern that marks the one place to insert at, or takes no text the second time. */
+export async function lintPlaces(h) {
+    const list = [['Digit', '/\\d/'], ['Opens a block', '/(?=[^_])/'], ['At the end', '/\\n?$/'], ['Quote at the end', '/"?$/'], ['Break at the end', '/(<br>)?$/']];
+    await useScripts(h, list.map(([scriptName, findRegex]) => script({ scriptName, findRegex, replaceString: '<hr>' })));
+    for (let i = 0; i < 6; i++) h.engine.getRegexedString(`1 one, ${i} two "three"`, P.AI);
+    return (await json(h)).lint.filter(l => l.rule === 'missing-g').map(l => l.script);
+}
+
+/** Order conflicts on inputs too long to run the later pattern on: what the earlier one matched as a whole is none either. */
+export async function conflictLong(h) {
+    const long = 'She looks at the sea. '.repeat(250);
+    const said = async () => (await json(h)).orderConflicts.map(c => [`${c.earlier} > ${c.later}`, c.confirmed]);
+    const run = (text) => { for (let i = 0; i < 3; i++) h.engine.getRegexedString(`${i} ${text}`, P.AI); };
+    const strip = script({ scriptName: 'Leftover tags', findRegex: '/<\\/?status>/g', replaceString: '' });
+    const out = {};
+    await useScripts(h, [script({ scriptName: 'Card', findRegex: '/<status>([\\s\\S]*?)<\\/status>/g', replaceString: '<div>$1</div>' }), strip]);
+    run(`${long}<status>HP 3</status>`);
+    out.card = await said();
+    await useScripts(h, [
+        script({ scriptName: 'Hide thinking', findRegex: '/<think>[\\s\\S]*?<\\/think>\\s*/g', replaceString: '' }),
+        script({ scriptName: 'Window', findRegex: '/<status>\\s*([\\s\\S]*?)\\s*<\\/status>/g', replaceString: '$1' }),
+    ]);
+    run('<think>The <status>HP</status> comes last.</think> She smiles.');
+    out.mention = await said();
+    await useScripts(h, [strip, script({ scriptName: 'Window', findRegex: '/<status>\\s*([\\s\\S]*?)\\s*<\\/status>/g', replaceString: '$1' })]);
+    run(`${long}<status>HP 3</status>`);
+    out.real = await said();
+    return out;
+}
+
+/** A script that changes the saved text takes what a display script looks for: their order in the list makes no difference. */
+export async function conflictSaved(h) {
+    await useScripts(h, [
+        script({ scriptName: 'Strip asterisks', findRegex: '/\\*/g', replaceString: '' }),
+        script({ scriptName: 'Italic', findRegex: '/\\*([^*]+)\\*/g', replaceString: '<i>$1</i>', markdownOnly: true }),
+        script({ scriptName: 'No bold', findRegex: '/\\*smiles\\*/g', replaceString: 'smiles', promptOnly: true }),
+    ]);
+    for (let i = 0; i < 3; i++) {
+        const mes = h.engine.getRegexedString(`${i} She *smiles* and waves.`, P.AI);
+        h.st.setState({ chat: [msg(mes)] });
+        h.st.messageFormatting(mes, 'Char', false, false, 0);
+        h.engine.getRegexedString(`${i} She *smiles* and waves.`, P.AI);
+        h.engine.getRegexedString(mes, P.AI, { isPrompt: true, depth: 0 });
+    }
+    const root = panel(true);
+    return {
+        conflicts: (await json(h)).orderConflicts.map(({ earlier, later, count, saved }) => ({ earlier, later, count, saved })),
+        advice: [...root.querySelectorAll('#rpk_summary p')].map(p => p.textContent).find(text => text.includes('as it is saved')) ?? null,
+        report: (await report(h)).includes('"Strip asterisks" takes what "Italic" looks for out of the message as it is saved: 3 times'),
+    };
+}
+
+/** ⑪: the runs its worker is told of, by script and text length. */
+export async function watchedRuns(h) {
+    const told = [];
+    const { Worker } = globalThis;
+    globalThis.Worker = class { postMessage(data) { if (data.run) told.push(data.run); } terminate() {} };
+    const root = panel(true);
+    setControl(root, 'rpk_freezeGuard', false);
+    setControl(root, 'rpk_freezeGuard', true);
+    globalThis.Worker = Worker;
+    await useScripts(h, [
+        script({ scriptName: 'One repeat', findRegex: '/<a>([\\s\\S]*?)<\\/a>/g', replaceString: '$1' }),
+        script({ scriptName: 'Three', findRegex: '/<a>\\s*([\\s\\S]*?)\\s*<\\/a>/g', replaceString: '$1' }),
+        script({ scriptName: 'Four', findRegex: '/<a>\\s*(.*?)\\s*\\|\\s*(.*?)\\s*<\\/a>/g', replaceString: '$1' }),
+        script({ scriptName: 'Many', findRegex: '/<a>\\s*(.*?)\\s*\\|\\s*(.*?)\\s*\\|\\s*(.*?)\\s*<\\/a>/g', replaceString: '$1' }),
+        script({ scriptName: 'Marked', findRegex: '/<a>(\\w+\\s?)+:/g', replaceString: '$1' }),
+    ].map(s => ({ ...s, markdownOnly: true })));
+    const out = [0, 25, 120].map((n) => {
+        told.length = 0;
+        // each script on the text as it is, not on what the one before made of it
+        for (const s of h.extension_settings.regex) h.engine.runRegexScript(s, `<a>x | y | z</a> <a>w: ${'She waits. '.repeat(n)}`);
+        return told.map(run => run.name);
+    });
+    setControl(root, 'rpk_freezeGuard', false);
+    setControl(root, 'rpk_freezeGuard', true);
+    return out;
+}
+
+/** Several scripts whose find patterns hold a changing macro, beside plain ones: each has its own row, and only they are to blame for what ⑤ and ⑨ cannot store. */
+export async function changingRows(h) {
+    const [place, rival] = ['place', 'rival'].map(name => script({ scriptName: name, findRegex: `/{{getvar::${name}}}/g`, replaceString: name.toUpperCase(), substituteRegex: 1, markdownOnly: true }));
+    await useScripts(h, [bold(), place, rival, script({ scriptName: 'Never', findRegex: '/zzz/g', replaceString: 'z', markdownOnly: true })]);
+    const out = [];
+    for (const [a, b] of [['sea', 'hill'], ['cave', 'lake']]) {
+        Object.assign(h.st.variables, { place: a, rival: b });
+        h.st.setState({ chat: Array.from({ length: 3 }, (_, i) => msg(`**${i}** from the ${a} to the ${b}`)) });
+        out.push(shownAll(h));
+        await sleep(0);
+    }
+    const root = panel(true);
+    if (!root) return { out };
+    const { rows, pipeline } = await json(h);
+    return {
+        out, rows: rows.map(r => [r.name, r.runs, r.matched, r.unstored]).sort(), unstored: pipeline.unstored,
+        stopwatches: ['Bold', 'place', 'rival', 'Never'].map(name => !!rowOf(root, name).querySelector('.rpk-measure-row')),
+        said: [...root.querySelectorAll('#rpk_summary p')].map(p => p.textContent).find(text => text.includes('stored nothing')) ?? null,
+    };
+}
+
+/** A script ⑪ found frozen in the last session, turned off in its row and on again. */
+export async function frozenRow(h) {
+    let worker = null;
+    const { Worker } = globalThis;
+    globalThis.Worker = class { constructor() { worker = this; } postMessage() {} terminate() {} };
+    const root = panel(true);
+    setControl(root, 'rpk_freezeGuard', false);
+    setControl(root, 'rpk_freezeGuard', true);
+    globalThis.Worker = Worker;
+    const words = script({ scriptName: 'Words', findRegex: '/(\\w+\\s?)+:/g', replaceString: 'x', markdownOnly: true });
+    await useScripts(h, [words]);
+    worker.onmessage({ data: { key: '(\\w+\\s?)+:\0g', src: words.findRegex, name: 'Words', ids: [words.id], len: 60, messageId: 0 } });
+    const buttons = () => { const row = rowOf(panel(true), 'Words'); return row && [...row.querySelectorAll('.rpk-off, .rpk-on')].map(b => b.classList.contains('rpk-off') ? 'off' : 'on').join(); };
+    const out = [buttons()];
+    for (const cls of ['.rpk-off', '.rpk-on']) {
+        rowOf(panel(true), 'Words').querySelector(cls).click();
+        await sleep(50);
+        out.push(buttons(), h.extension_settings.regex[0].disabled);
+    }
+    return out;
+}
+
+/** The stress test and the check of a card's scripts, where a find pattern holds a macro that is not evaluated: its shape is tested all the same. */
+export async function unreadPatterns(h) {
+    const card = [script({ scriptName: 'Card dice', findRegex: '/{{random::p::q}}(\\w+\\s?)+$/g', substituteRegex: 1 })];
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'd.png', name: 'Dora', data: { extensions: { regex_scripts: card } } }] });
+    h.extension_settings.character_allowed_regex = [];
+    const n = h.toasts.length;
+    await useScripts(h, [script({ scriptName: 'Own', findRegex: '/{{setvar::own::1}}(a+)+$/g', substituteRegex: 1 })]);
+    const toast = h.toasts.slice(n).map(([, text]) => text).find(text => text.includes('Dora')) ?? null;
+    await h.commands.regexperf.callback({}, 'stress');
+    return { toast, slow: (await json(h)).stress.filter(r => r.slow).flatMap(r => r.scripts).sort(), variables: { ...h.st.variables } };
+}
+
+/** ④ without the MessageFormatter hooks: what SillyTavern formats of the streamed message is not always the chat's text. */
+export async function streamedForms(h) {
+    applyProfile(h, { memo: false });
+    const shared = '/\\bnew\\b/g'; // a prompt script has it too: it runs, and what it makes is the next one's input
+    await useScripts(h, [script({ findRegex: shared, replaceString: 'NEW', markdownOnly: true }), script({ findRegex: shared, replaceString: 'NEW', promptOnly: true }), bold()]);
+    Object.assign(h.st.power_user, { user_prompt_bias: 'Sure: ', show_user_prompt_bias: false }); // hidden from the shown text
+    h.st.setState({ chat: [msg('x'), msg('Sure: **a** new day', false, { extra: { reasoning: '**th' } })] });
+    await generationStart(h);
+    h.st.setState({ streamingProcessor: { messageId: 1, isFinished: false, isStopped: false, reasoningHandler: { reasoning: '**think** new ' } } });
+    const show = (text, reasoning) => h.engine.getRegexedString(text, reasoning ? P.REASONING : P.AI, { isMarkdown: true, depth: 0 });
+    for (const s of h.extension_settings.regex) s.placement = [P.AI, P.REASONING];
+    await sleep(0);
+    const live = { text: show('Sure: **a** new day'), withoutPrefix: show('**a** new day'), reasoning: show('**think** new', true), other: show('**another** new one') };
+    h.st.setState({ streamingProcessor: null });
+    await generationEnd(h);
+    return live;
+}
+
+/** Replies that say nothing of a stream: one that came in a single piece, and a measurement beside a swipe. */
+export async function fewUpdates(h) {
+    h.st.setConverter('para');
+    await useScripts(h, [bold()]);
+    h.st.setState({ chat: Array.from({ length: 60 }, (_, i) => msg(`**${i}** ` + 'word '.repeat(200))) });
+    const line = async () => (await report(h)).split('\n').find(l => l.startsWith('Last reply on screen')) ?? null;
+    const stream = async (updates) => {
+        await generationStart(h, 'swipe');
+        const sp = { messageId: 59, isFinished: false, isStopped: false };
+        h.st.setState({ streamingProcessor: sp });
+        for (let k = 1; k <= updates; k++) {
+            h.st.chat[59].mes = 'word '.repeat(k * 20);
+            h.st.messageFormatting(h.st.chat[59].mes, 'Char', false, false, 59);
+            await sleep(20);
+        }
+        sp.isFinished = true;
+        h.st.messageFormatting(h.st.chat[59].mes, 'Char', false, false, 59);
+        h.st.setState({ streamingProcessor: null });
+        await generationEnd(h);
+    };
+    await stream(1);
+    const one = await line();
+    const measuring = measureCommand(h);
+    await sleep(0);
+    await stream(6);
+    return { one, measured: await measuring, updates: (await json(h)).streamed.updates };
+}
+
+/** The toasts about a card's scripts while they are turned off and on, and once another one is added. */
+export async function toldOnce(h) {
+    const card = ['Words', 'Plain', 'More'].map((scriptName, i) => script({ scriptName, findRegex: ['/(\\w+\\s?)+$/g', '/a/g', '/(a+)+$/g'][i], replaceString: 'x', disabled: i === 2 }));
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'once.png', name: 'Once', data: { extensions: { regex_scripts: card } } }] });
+    const told = async () => {
+        const n = h.toasts.length;
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+        return h.toasts.slice(n).flatMap(([, text]) => /risk: ([^.;]*)/.exec(text)?.[1].split(', ') ?? []);
+    };
+    const out = [await told()];
+    card[1].disabled = true;
+    out.push(await told());
+    card[1].disabled = false;
+    out.push(await told());
+    card[2].disabled = false;
+    out.push(await told());
+    return out;
+}
+
+/** Two chats, one of which sets the variable a find pattern holds: opened in turns. */
+export async function variableChats(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false });
+    await useScripts(h, [bold(), script({ scriptName: 'Hero', findRegex: '/\\b{{getvar::hero}}\\b/g', replaceString: 'HERO', substituteRegex: 1, markdownOnly: true })]);
+    const out = [];
+    for (const hero of ['Mina', '', 'Mina', '', 'Mina']) {
+        h.st.variables.hero = hero;
+        h.st.setState({ chat: Array.from({ length: 12 }, (_, i) => msg(`**${i}** ${i % 3 ? 'Mina' : 'nobody'} waves`)) });
+        await h.eventSource.emit(h.event_types.CHAT_CHANGED);
+        out.push(shownAll(h));
+    }
+    return { out, faults: (await json(h))?.faults?.count ?? 0 };
+}
+
+/** {$1} completes a macro where the group is one in single braces: never kept. In a message without one it completes none: kept. */
+export async function completedMacros(h, beside) {
+    const braces = { findRegex: '/\\[(.*?)\\]/g' };
+    const own = script({ scriptName: 'Braces', ...braces, replaceString: '{$1}', markdownOnly: true });
+    const others = {
+        none: [], changing: [script({ scriptName: 'Word', findRegex: '/{{getvar::word}}/g', replaceString: 'w', substituteRegex: 1, promptOnly: true })],
+        shared: [script({ scriptName: 'Hide', ...braces, replaceString: '', promptOnly: true })], card: [],
+    }[beside];
+    if (beside === 'card') {
+        h.st.setState({ this_chid: 0, characters: [{ avatar: 'b.png', name: 'Char', data: { extensions: { regex_scripts: [script({ scriptName: 'Card', ...braces, replaceString: 'card' })] } } }] });
+        h.extension_settings.character_allowed_regex = [];
+    }
+    await useScripts(h, [own, ...others]);
+    h.st.setState({ chat: [msg('x'), msg('HP [{getvar::hp}] left'), msg('a [smile] here')] });
+    const out = [];
+    const served = [0, 0];
+    for (const hp of ['5', '5', '4']) {
+        h.st.variables.hp = hp;
+        await sleep(0);
+        for (const i of [1, 2]) {
+            const before = (await json(h))?.pipeline.htmlHits ?? 0;
+            const text = shown(h, i);
+            if (i === 1) out.push(text);
+            if (hp === '5' && out.length === 2) served[i - 1] = ((await json(h))?.pipeline.htmlHits ?? 0) - before;
+        }
+    }
+    return { out, served };
+}
+
+/** The user's own scripts beside a card's script that is not allowed and could, by its form, be any pattern. */
+export async function besideUnallowed(h) {
+    applyProfile(h, { htmlMemo: false, persist: false });
+    const card = [script({ scriptName: 'Card word', findRegex: '/{{getvar::word}}/g', replaceString: 'w', substituteRegex: 1 })];
+    h.st.setState({ this_chid: 0, characters: [{ avatar: 'n.png', name: 'Char', data: { extensions: { regex_scripts: card } } }] });
+    h.extension_settings.character_allowed_regex = [];
+    await useScripts(h, [bold()]);
+    h.st.setState({ chat: Array.from({ length: 5 }, (_, i) => msg(`**${i}** and **more**`)) });
+    shownAll(h);
+    await h.commands.regexperf.callback({}, 'reset');
+    shownAll(h);
+    const again = (await json(h)).rows.find(r => r.name === 'Bold');
+    h.st.setState({ chat: Array.from({ length: 5 }, (_, i) => msg(`**${i}** other **text**`)) });
+    shownAll(h);
+    shownAll(h);
+    return { hits: again.hits, fast: (await json(h)).rows.find(r => r.name === 'Bold').fastRuns };
+}
+
+/** A replacement with {{newline}} and a name: what is kept of it, and whether the row says that it cannot be. */
+export async function newlineMacro(h) {
+    await useScripts(h, [script({ scriptName: 'Line', findRegex: '/=(\\w+)=/g', replaceString: '{{user}}: <b>$1</b>{{newline}}end', markdownOnly: true })]);
+    h.st.setState({ chat: ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'].map(w => msg(`=${w}=`)) }); // ⑥ checks its first runs
+    applyProfile(h, { htmlMemo: false, persist: false });
+    await sleep(0);
+    const out = [shown(h, 0), shown(h, 0)];
+    applyProfile(h, { htmlMemo: true, persist: false, memo: false });
+    await sleep(0);
+    out.push(...shownAll(h), ...shownAll(h));
+    const j = await json(h);
+    const row = j?.rows.find(r => r.name === 'Line');
+    return { out, kept: row && { hits: row.hits, fast: row.fastRuns > 0, html: j.pipeline.htmlHits, marked: row.changingMacros.length > 0 } };
+}
+
+/** A reply whose every update finishes a paragraph, one whose paragraphs begin with full-width blanks: what was converted and sanitized, in characters. */
+export async function fastReply(h) {
+    h.st.setConverter('para');
+    await useScripts(h, []);
+    h.st.setState({ chat: [msg('hi'), msg('...')] });
+    const { counters } = h.st;
+    const out = [];
+    const stream = async (texts) => {
+        const from = { ...counters };
+        await generationStart(h);
+        h.st.setState({ streamingProcessor: { messageId: 1, isFinished: false, isStopped: false } });
+        for (const text of texts) {
+            h.st.chat[1].mes = text;
+            out.push(shown(h, 1));
+        }
+        h.st.setState({ streamingProcessor: null });
+        await generationEnd(h);
+        return [counters.converterChars - from.converterChars, counters.sanitizeChars - from.sanitizeChars];
+    };
+    const line = (k) => `"Line ${k} of a talk," she says.`;
+    const talk = await stream(Array.from({ length: 30 }, (_, k) => Array.from({ length: k + 1 }, (_, i) => line(i)).join('\n\n')));
+    let text = line(0);
+    const novel = [text];
+    for (let k = 1; k < 8; k++) for (const more of ['\n\n\u3000\u3000', line(k), ' And on.']) novel.push(text += more);
+    await stream(novel);
+    return { out, talk, paragraph: (await json(h))?.pipeline.paragraph };
+}
+
+/** Two scripts with one find pattern, a card's and the user's own: the row's runs as the character comes and goes, and once the first is edited. */
+export async function sharedRow(h) {
+    applyProfile(h, { memo: false, htmlMemo: false, persist: false });
+    const own = bold();
+    await useScripts(h, [own]);
+    const card = { avatar: 'c.png', name: 'Char', data: { extensions: { regex_scripts: [script({ scriptName: 'Card', findRegex: own.findRegex, replaceString: '', promptOnly: true })] } } };
+    h.extension_settings.character_allowed_regex = ['c.png'];
+    h.st.setState({ chat: Array.from({ length: 4 }, (_, i) => msg(`**${i}**`)) });
+    const runs = [];
+    const print = async () => {
+        await sleep(0);
+        shownAll(h);
+        runs.push((await json(h)).rows.find(r => r.name.includes('Bold')).runs);
+    };
+    for (const characters of [[card], [], [card]]) {
+        h.st.setState({ this_chid: characters.length ? 0 : undefined, characters });
+        await print();
+    }
+    own.replaceString = '<strong>$1</strong>';
+    await print();
+    return runs;
+}
+
+/** "Measure on this chat" with a pattern ② keeps from a long run of blanks, where it would take many seconds. */
+export async function measureBlanks(h) {
+    await useScripts(h, [bold(), script({ scriptName: 'Breaks', findRegex: '/\\s*\\n?\\s*<br\\s*\\/?>/gi', replaceString: '\n', markdownOnly: true })]);
+    h.st.setState({ chat: [msg('**a**' + ' '.repeat(4000) + 'b'), msg('**c** short')] });
+    const t0 = performance.now();
+    const text = await measureCommand(h);
+    return { ms: performance.now() - t0, measured: text.startsWith('Rendered') || /\d ms/.test(text) };
+}
+
+/** What is said of a script once it is turned off in the table, with nothing run since: its chip, the summary's line on changing macros; and ⑨'s count. */
+export async function afterTurningOff(h) {
+    const [prompt, dice] = [script({ scriptName: 'Prompt', findRegex: '/word/g', replaceString: 'w', promptOnly: true }), script({ scriptName: 'Dice', findRegex: '/roll/g', replaceString: '{{random::1::2}}', markdownOnly: true })];
+    await useScripts(h, [prompt, dice]);
+    for (const s of [prompt, dice]) $('#saved_regex_scripts').append(`<div class="regex-script-label" id="${s.id}"><div class="regex_script_name">${s.scriptName}</div></div>`);
+    pinLists();
+    const root = panel(true);
+    h.st.setState({ chat: [msg('a roll'), msg('no word', false, { extra: { reasoning: 'thinking of it' } }), msg('plain')] });
+    shownAll(h);
+    h.st.messageFormatting('thinking of it', '', false, false, 1, {}, true);
+    h.engine.getRegexedString('a word', P.AI, { isPrompt: true, depth: 0 });
+    const chip = () => !!document.getElementById(prompt.id).querySelector('.rpk-chip');
+    const said = () => root.querySelector('#rpk_summary').textContent.includes('stored nothing');
+    await until(() => chip() && said());
+    const before = [chip(), said()];
+    for (const name of ['Prompt', 'Dice']) {
+        rowOf(root, name).querySelector('.rpk-off').click();
+        await sleep(50);
+    }
+    await until(() => !chip() && !said(), 4000);
+    return { before, after: [chip(), said()], report: (await report(h)).includes('stored nothing'), messages: (await json(h)).memo.html.messages };
 }

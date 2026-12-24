@@ -15,7 +15,7 @@ export async function resolve(specifier, context, next) {
 globalThis.SillyTavern = {
     getContext: () => ({
         extensionSettings: {},
-        eventSource: { on() { } },
+        eventSource: { on() { }, makeFirst() { } },
         event_types: {},
         getCurrentLocale: () => 'en',
         t: (strings, ...values) => strings.reduce((a, s, i) => a + s + (i < values.length ? values[i] : ''), ''),

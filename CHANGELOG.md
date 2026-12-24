@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.13.0 — 2026-12-24
+
+Why this release: two reviews of the whole code, checked in SillyTavern 1.20.1 itself, found that the figures were often better than what the extension does (time saved, the measurement in a long chat), that a script whose find pattern holds a changing macro could show another script's result or shut the extension down, and that the backtracking mark missed common status windows while it flagged harmless lists.
+
+### New
+
+- `↻` marks a script whose changing macro (`{{random}}`, `{{getvar}}`, ...) kept messages out of ⑤ and ⑨, with the macros and the count: such messages are formatted in full every time, and nothing said why the caches did not help.
+- A script that is off can be turned back on where it was turned off: the power button in its dimmed row, and `/regexperf on <script name>`.
+- "Measure on this chat" says how both times differ from the measurement before it, so an edit of a script can be judged at once.
+- "Last reply on screen": how often a reply was formatted while it streamed, what each time cost, and its share of the time the reply took. From 25% on it suggests a lower "Streaming FPS". Lag while streaming could not be told from the other renders until now.
+- Lint finds a repeated choice between characters, `(.|\s)*`, and saves the class ⑩ runs instead into the script, so that it is safe where this extension is not installed.
+- ⑪ also watches runs of patterns without a mark that have several repeats to share a long text, such as `\s*(.*?)\s*`. A reply that ends in thousands of blanks is enough to freeze those.
+
+### Fixes: what is shown
+
+- A find pattern with a chat variable raised an internal error for every message after a switch between a chat that sets the variable and one that does not. At the 20th the extension stepped aside until the page was reloaded.
+- A display script whose find pattern holds a changing macro could be taken for another one with `{{user}}` or `{{char}}` in it: ③ kept its result, ⑨ and ⑤ its old formatting. Nothing is kept of such runs now, and each such script has a row of its own. One that did not compile when the scripts were read was left out of the caches' keys and listed as invalid while it worked.
+- Reading the scripts could freeze the page for 20 s on a pattern with five macros, and ran the macros of find patterns, also of a card's scripts that were not allowed.
+- ④'s paragraph cache: a block that showdown converts inside another conversion (`<div markdown="1">`) lost the finished paragraphs in the live view, and a table right after a list item or a line of full-width blanks split differently until the reply was finished. A finished part is now taken out of a conversion of the whole text, which checks the split each time it grows.
+- ④, compromise mode: a script that trims the end of the text glued the line being written to the paragraph before it. The scripts see that more text follows now.
+- A reply whose stream broke off was rendered once more after SillyTavern had announced it, which wiped what other extensions had added to it.
+- Another extension's slow GENERATION_ENDED listener (one that makes an image, say) ended the next reply's generation for this extension: ④ stopped resting the scripts, and ⑤ and ⑨ stored every streaming update.
+- With "Auto-save Message Edits", ⑤ and ⑨ stored a result for every key typed into the editor of a message or of its reasoning.
+- SillyTavern 1.15 to 1.18: ④ rested the display scripts for every message rendered during a stream, and left them raw after it, as it did a reply cut off by an error.
+
+### Fixes: figures and advice
+
+- The time saved counted a script's first runs, in which the browser compiles its pattern, and so claimed more than SillyTavern alone would have spent: 22 to 28 ms for a first print whose regex stage takes it 16 to 17 ms. They are left out now (1 to 2 ms there; the stage takes 12).
+- "Measure on this chat" rendered the messages SillyTavern does not show: with 1000 messages of which 100 are loaded, it reported no saving and advised turning the features off. It renders those on screen, both ways in turns, three times, as SillyTavern prints them (the features-off pass took twice as long as SillyTavern alone does); it shows translated reasoning as SillyTavern does, puts chat variables back, no longer erases what the page ran meanwhile, and ends when a reply starts to stream.
+- The measurement froze the page on a script that ② keeps from running, and ⑪ then turned that script off. ② stays in the features-off pass where a run could take long.
+- The verdict blamed the features for a difference of 2%, and without the MessageFormatter hooks cleared regex when it was the whole cost.
+- The bar and its advice counted the updates ④ rested as full renders, so the regex share came out several times too low, and called what was left after the savings "what ②③④⑥ can save".
+- "Last reply's prompt and save" showed the figures of another extension's quiet request.
+- A script whose replacement was edited kept the old one's figures, and the panel went on blaming it. Advice names scripts in use only.
+- The stutter counters took the time a tab was hidden for a freeze, and counted only the last 512 renders of a long task.
+- A row's stopwatch showed 0 ms for scripts that never format the display; it is not offered there. ⚡ jumped to the wrong message when an earlier one had been deleted since the table was drawn. A cost chip stood on a script that is off, and ⑨'s usage counted every message up to three times. The row of a script ⑪ keeps off disappeared when it was turned off there.
+- On a Korean Windows the table drew the backslash of `\n` as `₩`. It uses SillyTavern's own monospace font now.
+- The memory limits and the sampling that depend on the device were saved into SillyTavern's settings file, so the first device to open it decided for all. They are saved only once you change them (values that were such a default are dropped once).
+
+### Fixes: backtracking, lint and conflicts
+
+- The mark is no longer a set of rules about neighbours: a repeat is exponential when it can read one text in two ways, and both ways are now read side by side. It finds lists in lists (`(?:\w+(?:\s\w+)*\n)+`), rounds that end in an optional group (`(?:\s*\[[^\]]+\](?:\n|<br>)?)+`), patterns that repeat `Label:\s*(.*)\n` (24 fields take 1 to 2 s on a reply of 411 characters, twice as long with every field more), and the search for a repeated passage (`(.{20,})[\s\S]*?\1`). It leaves alone lists, quotes and tables read line by line (`(?:^>.*\n?)+`), and repeated tags, attributes and bracketed blocks. Of 539 realistic patterns 61 lose a wrong mark and 12 gain a right one; checked against a separate program on 849, none that is exponential goes without.
+- The stress test passed patterns that freeze the page: its texts gave only one repeat something to share, took a backreference for nothing, and stopped after the first 60. It also named patterns for texts ② would not let through.
+- Lint "missing g" flagged scripts that insert at one place, such as `(?=[^_])`; adding g there made them insert before every character.
+- A block the earlier script took as a whole was called a possible conflict on long messages. Between a script that changes the saved text and one that changes what is shown or sent, the advice was to swap them, which changes nothing.
+- The report advised replacing `(?:\*|_|~)+` by `[\s\S]`; it names the class of the branches now.
+- The check of a character's or a preset's scripts warned only after SillyTavern had asked to allow them and printed the chat with them. It comes first now, and names each script once.
+- ⑪ cannot work in Safari and on iOS, where the worker writes no note while the page hangs. The descriptions say so, and the toast promises nothing there.
+
+### Speed
+
+- ③, ⑥, ⑨ and ⑤ apply to replacements such as `<font color=$1>` and `{hp:$1}`; they were treated like `{{random}}`. Each match is checked instead. `{{newline}}` and `{{noop}}`, which never change, no longer keep a script out either.
+
+### Cleanup
+
+- Removed: the pairwise comparison of patterns with changing macros, the analyzer's rules about what follows what, code that could not run, and fallbacks for SillyTavern versions the extension does not support. Comments that contradicted the code are corrected.
+- The Korean texts are in one style again, and both READMEs are checked against the code: installing by address first (a copied folder is never updated), what "Also clean up extension data" removes, SillyTavern's own option names.
+
+### Tests
+
+- 49 new cases, 47 of which fail on 0.12.0 (the other two guard the new code), and 48 more hand-checked patterns for the analyzer. Each test has a browser storage of its own, so a page of the one before no longer holds ⑤'s database. The staging branch is pinned to its newest commit.
+
 ## 0.12.0 — 2026-12-22
 
 Why this release: a pattern that backtracks without end froze the page whenever its chat opened, and nothing here could help. ⑧ counts runs that have ended, the backtracking mark reads a pattern's shape only, and a preset's scripts were not looked at.

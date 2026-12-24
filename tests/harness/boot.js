@@ -3,7 +3,9 @@
 // Options: ?locale=ko-kr (UI language), ?hooks=0 (no MessageFormatter, like older SillyTavern), ?settings=<json>,
 // ?prewrap=1 (another extension has already wrapped RegexProvider.instance.get), ?old=1 (a regex engine without a
 // provider to patch, as before 1.15.0), ?ready=0 (the scenario emits APP_READY itself), ?theme=1 (SillyTavern-like styling and
-// the extension's stylesheet, for screenshots), ?seenhook=1 (another extension's AFTER_REGEX hook, added before this one starts).
+// the extension's stylesheet, for screenshots), ?seenhook=1 (another extension's AFTER_REGEX hook, added before this one starts),
+// ?early=slowEnd,regexUi (event listeners registered before this extension's: another extension busy, until __endSlow() is called, at
+// GENERATION_ENDED; the Regex extension, which asks to allow a card's or a preset's scripts), ?memory=2 (the device's memory in GB).
 const params = new URLSearchParams(location.search);
 const variant = params.get('variant') ?? 'none';
 localStorage.setItem('language', params.get('locale') ?? 'en');
@@ -35,6 +37,7 @@ globalThis.SillyTavern = {
         calls.getContext++;
         return {
             chat: st.chat,
+            chatMetadata: st.chat_metadata,
             characters: st.characters,
             characterId: st.this_chid,
             groupId: st.groupId,
@@ -81,10 +84,16 @@ if (params.get('prewrap') === '1') { // another extension's wrapper, loaded firs
     inst.get = (regexString) => prev(regexString);
 }
 // The extension sizes some defaults by navigator.deviceMemory: pin it, so the defaults the tests expect do not depend on the machine.
-Object.defineProperty(navigator, 'deviceMemory', { value: 8, configurable: true });
+Object.defineProperty(navigator, 'deviceMemory', { value: Number(params.get('memory') ?? 8), configurable: true });
 const seenHook = (mes) => mes + ' (seen)';
 const addSeenHook = (order) => MessageFormatter.addHook(seenHook, { stage: MessageFormatter.stage.AFTER_REGEX, order });
 if (params.get('seenhook') === '1') addSeenHook();
+const early = (params.get('early') ?? '').split(',');
+if (early.includes('slowEnd')) eventSource.on(event_types.GENERATION_ENDED, () => new Promise((ok) => { window.__endSlow = ok; }));
+if (early.includes('regexUi')) {
+    eventSource.on(event_types.CHAT_CHANGED, () => { toasts.push(['popup', 'allow the scripts of the card?']); });
+    eventSource.on(event_types.PRESET_CHANGED, () => { toasts.push(['popup', 'allow the scripts of the preset?']); });
+}
 if (variant !== 'none') await import(`/scripts/extensions/third-party/${variant}/index.js`);
 if (params.get('ready') !== '0') await eventSource.emit(event_types.APP_READY);
 

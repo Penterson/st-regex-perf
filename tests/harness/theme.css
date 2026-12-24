@@ -1,7 +1,8 @@
 /* A SillyTavern-like look for the screenshots (tests/screenshots.mjs): its colours, variables and the few classes the
-   panel uses. Not loaded by the tests. */
+   panel uses. Loaded with ?theme=1. */
 :root {
     --SmartThemeBodyColor: rgb(220, 220, 210);
+    --monoFontFamily: "Noto Sans Mono", "Courier New", Consolas, monospace;
     --SmartThemeBlurTintColor: rgba(23, 23, 23, 0.96);
     --warning: #f0a040;
     color-scheme: dark;
@@ -12,7 +13,7 @@ body {
     padding: 14px;
     background: #1b1b1b;
     color: var(--SmartThemeBodyColor);
-    font-family: "Noto Sans", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-family: "Noto Sans", "Segoe UI", Roboto, "Noto Sans KR", Helvetica, Arial, sans-serif;
     font-size: 15px;
 }
 

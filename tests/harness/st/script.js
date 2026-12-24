@@ -32,7 +32,9 @@ export const counters = { saveSettings: 0, saveChat: 0, makeHtml: 0, sanitize: 0
 /**
  * The markdown converter: the identity by default (so tests can assert on the text), or, with setConverter('para'),
  * a small paragraph/bold converter whose cost grows with the input, for the benchmarks; 'numbered' is 'para' with each
- * paragraph numbered, so a conversion depends on the whole text (what the ④ paragraph cache's self-check must catch).
+ * paragraph numbered, so a conversion depends on the whole text (what the ④ paragraph cache's self-check must catch), and
+ * 'late' is 'para' where a paragraph with [[open]] takes in the ones after it, as a list item with a table does. Like
+ * showdown, all but the identity convert the inside of a <div markdown="1"> by a call of makeHtml() of its own.
  */
 let converterMode = 'identity';
 const PARA_PASSES = [
@@ -60,9 +62,10 @@ export function Converter() {
         counters.converterChars += s.length;
         if (converterMode === 'identity') return s;
         // a handful of passes over the text, as a markdown converter makes (showdown runs dozens)
-        let out = s;
+        let out = s.replace(/<div markdown="1">\n([\s\S]*?)\n<\/div>/g, (_, inner) => `<div>${this.makeHtml(inner).replace(/\n/g, '')}</div>`);
         for (let k = 0; k < 64; k++) for (const [re, rep] of PARA_PASSES) out = out.replace(re, rep);
-        return out.split(/\n{2,}/).map((p, i) => `<p${converterMode === 'numbered' ? ` data-n="${i}"` : ''}>` + p.replace(/\n/g, '<br>') + '</p>').join('\n');
+        const inside = (i, all) => converterMode === 'late' && all.slice(0, i).some(p => p.includes('[[open]]'));
+        return out.split(/\n{2,}/).filter(p => !/^\u3000+$/.test(p)).map((p, i, all) => `<p${converterMode === 'numbered' ? ` data-n="${i}"` : inside(i, all) ? ' class="in"' : ''}>` + p.replace(/\n/g, '<br>') + '</p>').join('\n');
     };
 }
 export const showdown = { Converter };
@@ -116,8 +119,9 @@ export function setState(patch) {
 export function saveSettingsDebounced() { counters.saveSettings++; }
 export async function saveChatConditional() { counters.saveChat++; }
 
-/** The chat variables {{getvar::name}} reads; a name can hold a macro itself, as in SillyTavern's macro engine. */
+/** The chat variables {{getvar::name}} reads and {{setvar::name::value}} sets; a name can hold a macro itself, as in SillyTavern's macro engine. */
 export const variables = {};
+export const chat_metadata = { variables };
 let rolls = 0;
 /** Restarts the {{random}} sequence. */
 export function reseed() { rolls = 0; }
@@ -137,7 +141,7 @@ export function substituteParams(content, options = {}) {
     const o = options && typeof options === 'object' ? options : { name1Override: arguments[1], name2Override: arguments[2] };
     // {{group}} is the members' names (the current group's), {{persona}} the persona description, as SillyTavern resolves them
     const groupNames = () => (groups.find(g => g.id === groupId)?.members ?? []).map(a => characters.find(c => c.avatar === a)?.name ?? a).join(', ');
-    const env = { user: o.name1Override ?? name1, char: o.name2Override ?? name2, persona: () => substituteParams(power_user.persona_description), group: groupNames, ...o.dynamicMacros };
+    const env = { user: o.name1Override ?? name1, char: o.name2Override ?? name2, persona: () => substituteParams(power_user.persona_description), group: groupNames, newline: '\n', noop: '', ...o.dynamicMacros };
     const post = typeof o.postProcessFn === 'function' ? o.postProcessFn : (x) => x;
     const out = String(content).replace(/<(USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>|{{([^{}]*)}}/gi, (m, legacy, body) => {
         if (legacy) return post(String(env[LEGACY[legacy.toLowerCase()]]));
@@ -145,6 +149,10 @@ export function substituteParams(content, options = {}) {
         const key = name.trim();
         if (/^random$/i.test(key)) return post(args.length ? args[rolls++ % args.length] : String(rolls++));
         if (/^getvar$/i.test(key)) return post(String(variables[args.join('::')] ?? ''));
+        if (/^setvar$/i.test(key)) {
+            variables[args[0]] = args.slice(1).join('::');
+            return '';
+        }
         if (/^slow$/i.test(key)) { // test-only: a macro that takes 2 ms
             const end = performance.now() + 2;
             while (performance.now() < end) { /* busy */ }

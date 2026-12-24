@@ -294,10 +294,6 @@
     backdrop-filter: blur(12px); /* a theme's tint can be see-through: the rows below would show in the title */
 }
 
-.regex-perf-kit .rpk-table th[title]:not(.rpk-sortable) {
-    cursor: help;
-}
-
 .regex-perf-kit .rpk-table .rpk-col-rank {
     opacity: 0.5;
 }
@@ -317,7 +313,7 @@
 
 .regex-perf-kit .rpk-table td.rpk-lit {
     max-width: 160px;
-    font-family: monospace;
+    font-family: var(--monoFontFamily, monospace); /* the Korean fallback for monospace draws \ as ₩ */
     opacity: 0.75;
 }
 
@@ -364,7 +360,7 @@
 }
 
 .regex-perf-kit .rpk-badge {
-    font-family: monospace;
+    font-family: var(--monoFontFamily, monospace);
     font-size: 0.85em;
     margin-left: 2px;
     opacity: 0.55;
@@ -381,6 +377,11 @@
     .regex-perf-kit .rpk-act span:hover {
         opacity: 1;
     }
+}
+
+/* a script that is off, in its dimmed row: the one control there that brings it back */
+.regex-perf-kit .rpk-act .rpk-on {
+    opacity: 1;
 }
 
 /* the time a script costs, from its stopwatch */
@@ -527,11 +528,12 @@
 }
 
 /* A control whose work is running: a measurement (the measure button itself shows its progress and stops it),
-   clearing saved results, a lint fix, turning a script off. */
+   clearing saved results, a lint fix, turning a script off or back on. */
 .regex-perf-kit.rpk-measuring .rpk-act .rpk-measure-row,
 .regex-perf-kit.rpk-busy-clear #rpk_clear_persist,
 .regex-perf-kit.rpk-busy-fix .rpk-fix,
-.regex-perf-kit.rpk-busy-off .rpk-act .rpk-off {
+.regex-perf-kit.rpk-busy-off .rpk-act .rpk-off,
+.regex-perf-kit.rpk-busy-off .rpk-act .rpk-on {
     opacity: 0.4;
     cursor: progress;
 }

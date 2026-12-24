@@ -20,7 +20,7 @@
     "staging": {
         "repo": "SillyTavern/SillyTavern",
         "ref": "staging",
-        "commit": "518013e2800aad1b61a842eae45aaa12acf7ff34",
+        "commit": "b48ed9ad108d8c54d52da7fdb8b84cd16d2d38b7",
         "files": [
             ".eslintrc.cjs",
             "public/lib/eventemitter.js",

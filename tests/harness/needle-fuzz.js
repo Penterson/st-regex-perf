@@ -2,6 +2,17 @@
 // hand-checked extractNeedle() cases, and a differential fuzzer of the prefilter's soundness: whenever the
 // prefilter says "skip", the regex must have no match in the string.
 
+/** A small seeded generator of numbers from 0 to 1. */
+export const mulberry32 = (seed) => {
+    let state = seed;
+    return () => {
+        state = (state + 0x6D2B79F5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+};
+
 /** [pattern, flags, expected needles (null: no prefilter)] */
 export const CASES = [
     ['</status>', '', ['</status>']],
@@ -88,7 +99,7 @@ export const REASONS = [
     ['(?:foo|\\d+)\\s', '', 'branch'],
     ['foo|', '', 'branch'],
     [Array.from({ length: 17 }, (_, k) => 'w' + k).join('|'), '', 'too-many'],
-    ['abc', 'v', 'v-flag'],
+    ['abc', 'v', 'syntax'], // SillyTavern accepts no v flag
     ['x(?i:abc)', '', 'case-modifier'],
     ['(\\p{a)|b}', 'u', 'syntax'],
 ];
@@ -151,8 +162,8 @@ export const TEMPLATES = [
  */
 export const REDOS = [
     ['(x+)+!', '', 'exp'], ['(a|a)+!', '', 'exp'], ['(\\w|\\d)+!', '', 'exp'], ['(\\s*\\n){3,}!', 'g', 'exp'], ['^(\\s*\\w+)*$', '', 'exp'],
-    ['(a*)*!', '', 'exp'], ['(?:ab|a)+b', '', 'exp'], ['(\\d+)+$', '', 'exp'], ['([a-z]+)*!', '', 'exp'], ['(.+)+x', '', 'exp'],
-    ['(?:\\s|\\t)+!', '', 'exp'], ['(?:\\w+\\s?)+!', '', 'exp'], ['(a|ab)+!', '', 'exp'], ['x(\\s*\\s*)*y', '', 'exp'], ['(?:a+){2,}!', '', 'exp'],
+    ['(a*)*!', '', 'exp'], ['(?:ab|a)+b', '', null], ['(\\d+)+$', '', 'exp'], ['([a-z]+)*!', '', 'exp'], ['(.+)+x', '', 'exp'],
+    ['(?:\\s|\\t)+!', '', 'exp'], ['(?:\\w+\\s?)+!', '', 'exp'], ['(a|ab)+!', '', null], ['(a|ab|b)+!', '', 'exp'], ['x(\\s*\\s*)*y', '', 'exp'], ['(?:a+){2,}!', '', 'exp'],
     ['<(.*)*>', '', 'exp'], ['(x+x+)+y', '', 'exp'], ['(?:a|b+)*!', '', 'exp'], ['((a*))+!', '', 'exp'],
     ['\\s*\\s*!', '', 'poly'], ['.*.*!', '', 'poly'], ['[\\s\\S]*?[\\s\\S]*!', '', 'poly'], ['\\w*\\w*!', '', 'poly'], ['a+a+!', '', 'poly'], ['[ab]*b*c', '', 'poly'],
     ['abc', '', null], ['<status>([\\s\\S]*?)<\\/status>', 'g', null], ['\\*\\*(.+?)\\*\\*', 'g', null], ['^#+ (.*)$', 'gm', null], ['[^<]*!', '', null],
@@ -162,7 +173,7 @@ export const REDOS = [
     ['("|\')(.*?)\\1', '', null], ['\\[(.*?)\\]', 'g', null], ['(?:<summary>)([\\s\\S]*?)(?:<\\/summary>)', 'g', null], ['(?=a+)+b', '', null],
     // a round cannot end anywhere but at its delimiter: linear, or quadratic over the starting points at most
     ['(?:.*\\n)+END', 'g', null], ['(?:- .*\\n)+END', 'g', null], ['(?:[^\\S\\n]*\\n){3,}!', 'g', null], ['(?:<br\\s*\\/?>\\s*)+$', 'gi', null], ['(?:<[^>]+>\\s*)+$', 'g', null],
-    ['(?:\\w+\\s)+END', 'g', null], ['(?:"[^"]*"\\s*)+$', 'g', null], ['(?:\\w+,\\s*)+\\w+!', 'g', 'poly'],
+    ['(?:\\w+\\s)+END', 'g', null], ['(?:"[^"]*"\\s*)+$', 'g', null], ['(?:\\w+,\\s*)+\\w+!', 'g', null],
     // a loop at the end that needs 4 rounds or more fails by itself where the text has fewer
     ['<status>(?:\\s*.*\\n){12}', 'g', 'exp'], ['(?:.*\\s*\\n){10}', 'g', 'exp'],
     // nothing after the loop that could fail: the first way through is taken, and no other is tried
@@ -191,6 +202,29 @@ export const REDOS = [
     ['💬(?:.*?💬)+】', '', 'exp'], ['x(?:[🌸💕]+\\s?)+!', '', 'exp'], ['x(?:[🌸💕]+\\s?)+!', 'u', 'exp'], ['(?:💬[^💬\\n]*)+】', '', null], ['(?:💬[^💬\\n]*)+】', 'u', null],
     // the pattern's own characters belong to what . and a negated class match
     ['【(?:.*?。)+】', 'g', 'exp'], ['(?:[^\\n]*[，。！？])+\\n', 'g', 'exp'], ['(?:[^\\n]*\\u3002)+\\n', 'g', 'exp'], ['(?:.*상태.*)+끝', 'g', 'exp'], ['(?:[^。]*。)+】', 'g', null],
+    // inside a line no other begins, and inside a word none ends: a round that asks for that has one place to end
+    ['((?:^\\d+\\. .+(?:\\n|$))+)$', 'gm', null], ['((?:^>.*\\n?)+)(?=\\n|$)', 'gm', null], ['(?:^\\|.*\\|\\n?)+$', 'gm', null], ['^(?:\\b\\w+\\b\\s*)+:', 'gm', null],
+    ['(?:(?:^|\\n)[-*] [^\\n]*)+(?=\\n\\n|$)', 'g', null], ['x(?:\\b ?.)*<\\/a>', 'gm', 'exp'], ['^((\\b|\\*)\\s*\\w+\\n?)*:', 'g', 'exp'], ['(?:.*(?:\\n|$))+<end>', 'g', null],
+    // a group that repeats has to be taken as a whole: \s* cannot match <li>
+    ['<ul[^>]*>(?:\\s*<li[^>]*>[^<]*<\\/li>)*\\s*<\\/ul>', 'gi', null], ['<div(?:\\s+[\\w-]+="[^"]*")*\\s*>', 'g', null], ['(?:\\((?:[^()]|\\([^()]*\\))*\\)\\s*)+$', 'gm', null],
+    ['\\[\\s*"(?:[^"\\\\]|\\\\.)*"(?:\\s*,\\s*"(?:[^"\\\\]|\\\\.)*")*\\s*\\]', 'g', null], ['(?:(?:ab)*c?)+!', '', 'exp'], ['x(?:,\\s?(?:\\w+\\s?)*)+!', '', 'exp'],
+    // what a round's last item can leave out, the next one can begin with; a round that is nothing else has to take it
+    ['<status>(?:\\s*\\[([^\\]]+)\\](?:\\n|<br>)?)+<\\/status>', 'g', 'exp'], ['<ul>(?:\\s*<li>[^<]*<\\/li>(?:\\r?\\n)?)+<\\/ul>', 'g', 'exp'], ['(?:<li>[^<]*<\\/li>(?:\\r?\\n)?)+<\\/ul>', 'g', null],
+    ['(?:,?\\n.*(?:\\n|$))*?(?=!)', 'gm', 'exp'], ['x(.+?(?:\\r?\\n)?(?:^|\\n))*$', 'gm', 'exp'], ['(?:(?:^|\\n)[^\\n]*)+!', 'gm', 'exp'], ['(?:.+\\n?(?:^|\\n))+!', 'gm', 'exp'], ['(?:- .+\\n?(?:\\n|$))+!', 'gm', null], ['((?:\\r?\\n)?)+!', '', null], ['(?:(?:^|\\n)\\s*[-*] .*)+!', 'gm', null],
+    // a loop in a loop: the inner one's next round can be the outer one's
+    ['<list>\\n(?:\\w+(?:\\s\\w+)*\\n)+<\\/list>', 'g', 'exp'], ['<list>\\n(?:\\w+(?: \\w+)*\\n)+<\\/list>', 'g', null], ['<status>\\n(?:\\[[^\\]]*\\](?:\\s*\\[[^\\]]*\\])*\\n)+<\\/status>', 'g', 'exp'],
+    ['(?:(?:^\\|.*\\|\\n?)+\\n)+<\\/table>', 'gm', 'exp'], ['(?:^#+ .*\\n(?:.+\\n)*)+<\\/notes>', 'gm', 'exp'],
+    // up to a few rounds a choice doubles the ways a few times only
+    ['<ul>(?:\\s*<li>([^<]*)<\\/li>(?:\\n|<br>)?){1,5}<\\/ul>', 'g', null], ['<ul>(?:\\s*<li>([^<]*)<\\/li>(?:\\n|<br>)?){1,50}<\\/ul>', 'g', 'exp'],
+    // a $ that what stands before it can always reach is no reason to try again
+    ['((?:^> ?.*\\n?)+)$', 'gm', null], ['^>\\s*(.*)(?:\\n>\\s*(.*))*$', 'gm', null], ['^(?:.*\\|){3,}.*$', 'gm', null], ['(?:[^\\n]+\\n?)+$', 'g', 'exp'], ['(?:【[^】]*】\\s*[^【\\n]*\\n?)+$', 'gm', 'exp'],
+    // a quote escaped in the text; a lookahead has settled what its group holds
+    ['"(?:\\\\"|[^"])*"', 'g', null], ['(["\'])(?:(?=(\\\\?))\\2.)*?\\1', 'g', null],
+    // the label's blank can go to either of two repeats, on every line: 2 ways a field
+    [`<info>${'(?:\\w:\\s*(.*)\\n)?'.repeat(16)}<\\/info>`, 'g', 'exp'], [`<info>${'(?:\\w:\\s*(.*)\\n)?'.repeat(24)}`, 'g', null], // an optional field that fails is left out
+    [`<info>${'\\w:\\s*(.*)\\n'.repeat(16)}<\\/info>`, 'g', 'exp'], [`<info>${'\\w:\\s*(.*)\\n'.repeat(8)}<\\/info>`, 'g', null], [`<info>${'\\w: (.*)\\n'.repeat(24)}<\\/info>`, 'g', null],
+    // the repeated passage: every length of the first one is looked for in all that follows
+    ['(.{20,})[\\s\\S]*?\\1', 'g', 'poly'], ['(\\b\\w+(?:\\s+\\w+){4,})[\\s\\S]*?\\1', 'g', 'poly'], ['<(\\w+)[^>]*>([\\s\\S]*?)<\\/\\1>', 'g', null], ['<(a|b)>\\s*([\\s\\S]*?)\\s*<\\/\\1>', 'g', null],
     // what can be missing between two repeats
     ['\\s*,?\\s*;', 'g', 'poly'], ['x\\s*,?\\s*,?\\s*;', 'g', 'poly'], ['\\s*\\n?\\s*<br>', 'g', 'poly'], ['\\s*,\\s*;', 'g', null],
 ];
@@ -259,13 +293,7 @@ const GROUPS = ['(', '(', '(?:', '(?:', '(?<n>', '(?=', '(?!', '(?<=', '(?<!', '
  * @returns {{seed: number, valid: number, skips: number, matched: number, lenSkips: number, andSkips: number}}
  */
 export function fuzz(extractNeedle, { seed, patterns }) {
-    let state = seed;
-    const rand = () => { // mulberry32
-        state = (state + 0x6D2B79F5) | 0;
-        let t = Math.imul(state ^ (state >>> 15), 1 | state);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
+    const rand = mulberry32(seed);
     const pick = (list) => list[Math.floor(rand() * list.length)];
     const chance = (p) => rand() < p;
 
@@ -345,8 +373,9 @@ export function fuzz(extractNeedle, { seed, patterns }) {
 
 /** easeSource(): [source, flags, the rewritten source or null]. */
 export const EASED = [
-    ['(?:\\s|\\w)*x', '', '(?:[\\s\\w])*x'], ['(?:a|[b-d]|\\n)+', '', '(?:[\\u0061b-d\\u000a])+'], ['(?<n>a|\\d)+', '', '(?<n>[\\u0061\\d])+'],
-    ['([^<]|\\n)*<', '', '([^\\u003c])*<'], ['x(?:(a|b)+y)*', '', 'x(?:([\\u0061\\u0062])+y)*'],
+    ['(?:\\s|\\w)*x', '', '(?:[\\s\\w])*x'], ['(?:a|[b-d]|\\n)+', '', '(?:[ab-d\\n])+'], ['(?<n>a|\\d)+', '', '(?<n>[a\\d])+'],
+    ['(?:\\*|_|~)+', '', '(?:[*_~])+'], ['(\\]|-|\\^|\\\\|\\/)+', '', '([\\]\\-\\^\\\\/])+'],
+    ['([^<]|\\n)*<', '', '([^<])*<'], ['(.|\\s)*x', '', '([\\s\\S])*x'], ['(?:.|\\n)+', 'g', '(?:[^\\r\\u2028\\u2029])+'], ['(.|\\r|\\n)*', 's', '([\\s\\S])*'], ['x(?:(a|b)+y)*', '', 'x(?:([ab])+y)*'],
     ['(a|b)', '', null], ['(a|b){2,5}', '', null], ['(a|bc)*', '', null], ['(a+|b)*', '', null], ['(a|^)*', '', null], ['[\\s\\S]*', '', null],
     ['(?:[^<]|a)*', 'i', null], ['(?:\\W|a)*', 'iu', null], ['(?:[a\\]]|b)*', '', null], ['(?:[+-]|b)*', '', null],
 ];
@@ -360,13 +389,7 @@ export function fuzzBoost({ easeSource, lastStartOf, replaceUntil }, { seed, pat
         const got = easeSource(source, flags);
         if (got !== want) throw new Error(`easeSource(/${source}/${flags}) = ${got}, want ${want}`);
     }
-    let state = seed;
-    const rand = () => {
-        state = (state + 0x6D2B79F5) | 0;
-        let t = Math.imul(state ^ (state >>> 15), 1 | state);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
+    const rand = mulberry32(seed);
     const pick = (list) => list[Math.floor(rand() * list.length)];
     const ONE = ['.', '\\n', '\\s', '\\S', '\\w', '\\W', '\\d', 'a', 'b', 'K', 'ſ', 'σ', '<', '>', '-', '😀', '\\]', '\\u0041', '\\r', '\\u2028', '\\.', '[ab]', '[a-c]', '[^<]', '[^a]', '[^>b]', '[+-]', '[^]', '[]'];
     const CHARS = ['a', 'b', 'c', 'A', 'B', 'k', 'K', 'K', 's', 'S', 'ſ', 'σ', 'ς', 'Σ', '<', '>', '<t>', '</t>', '-', '+', ']', '.', '😀', '\ud83d', '\n', '\r', '\u2028', ' ', '1'];

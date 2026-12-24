@@ -6,19 +6,20 @@ import { launch } from './server.mjs';
 import { tests } from './cases.mjs';
 
 const { server, browser, close } = await launch();
+let context; // the running test's own storage: a page of the one before can hold ⑤'s database for many seconds
 const VARIANTS = { none: 'none', baseline: 'baseline', current: 'st-regex-perf' };
 
 /**
  * Opens a fresh harness page.
  * @param {'none'|'baseline'|'current'} variant
- * @param {{locale?: string, hooks?: boolean, settings?: object, prewrap?: boolean, old?: boolean, theme?: boolean, ready?: boolean}} [options]
+ * @param {{locale?: string, hooks?: boolean, settings?: object, prewrap?: boolean, old?: boolean, theme?: boolean, ready?: boolean, seenHook?: boolean, early?: string, memory?: number}} [options]
  */
-async function open(variant, { locale = 'en', hooks = true, settings, prewrap = false, old = false, theme = false, ready = true, seenHook = false } = {}) {
-    const page = await browser.newPage();
+async function open(variant, { locale = 'en', hooks = true, settings, prewrap = false, old = false, theme = false, ready = true, seenHook = false, early = '', memory } = {}) {
+    const page = await context.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-    const extra = (hooks ? '' : '&hooks=0') + (settings ? '&settings=' + encodeURIComponent(JSON.stringify(settings)) : '') + (prewrap ? '&prewrap=1' : '') + (old ? '&old=1' : '') + (theme ? '&theme=1' : '') + (ready ? '' : '&ready=0') + (seenHook ? '&seenhook=1' : '');
+    const extra = (hooks ? '' : '&hooks=0') + (settings ? '&settings=' + encodeURIComponent(JSON.stringify(settings)) : '') + (prewrap ? '&prewrap=1' : '') + (old ? '&old=1' : '') + (theme ? '&theme=1' : '') + (ready ? '' : '&ready=0') + (seenHook ? '&seenhook=1' : '') + (early ? `&early=${early}` : '') + (memory ? `&memory=${memory}` : '');
     await page.goto(`${server.url}/?variant=${VARIANTS[variant]}&locale=${locale}${extra}`);
     await page.waitForFunction('window.__ready === true', { timeout: 20000 }).catch((e) => {
         throw new Error(`harness did not boot (${variant}): ${errors.join(' | ') || e.message}`);
@@ -52,6 +53,7 @@ let passed = 0;
 for (const [name, fn] of tests) {
     if (!filter.test(name)) continue;
     const t0 = Date.now();
+    context = await browser.createBrowserContext();
     try {
         await fn({ open, each });
         passed++;
@@ -59,6 +61,8 @@ for (const [name, fn] of tests) {
     } catch (e) {
         failed++;
         console.log(`FAIL  ${name}\n      ${String(e?.stack ?? e).split('\n').slice(0, 12).join('\n      ')}`);
+    } finally {
+        await context.close();
     }
 }
 await close();
