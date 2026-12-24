@@ -1798,7 +1798,7 @@ export async function adaptive(h) {
     const j = await json(h);
     const root = panel(true);
     root.querySelector('#rpk_measure').click();
-    await until(() => root.querySelector('#rpk_measure_result .rpk-verdict'));
+    await until(() => root.querySelector('#rpk_measure_result .rpk-verdict'), 20000); // a measurement takes up to 5 s, on a slow machine more
     return {
         light: j.pipeline.light, regexPct: j.pipeline.regexPct, sampled: j.rows[0]?.sampled, runs: j.rows[0]?.runs, pipeline: j.pipeline,
         summary: root.querySelector('#rpk_summary').textContent,
