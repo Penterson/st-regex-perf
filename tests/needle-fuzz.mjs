@@ -15,7 +15,7 @@ export async function resolve(specifier, context, next) {
 globalThis.SillyTavern = {
     getContext: () => ({
         extensionSettings: {},
-        eventSource: { on() { }, makeFirst() { } },
+        eventSource: { on() { }, makeFirst() { }, makeLast() { } },
         event_types: {},
         getCurrentLocale: () => 'en',
         t: (strings, ...values) => strings.reduce((a, s, i) => a + s + (i < values.length ? values[i] : ''), ''),
@@ -33,4 +33,4 @@ const r = fuzz(extractNeedle, { seed, patterns: Number(process.env.FUZZ_PATTERNS
 console.log(`  ok  fuzz seed ${r.seed}: ${r.valid} valid patterns, ${r.skips} prefilter skips (${r.lenSkips} by length, ${r.andSkips} by a mandatory term), ${r.matched} matches, no skipped match`);
 
 const b = fuzzBoost(rest, { seed, patterns: Number(process.env.FUZZ_PATTERNS ?? 40000) });
-console.log(`  ok  ⑩ ${EASED.length} hand-checked cases; fuzz: ${b.eased} runs of a rewritten pattern and ${b.stopped} stopped early, ${b.matches} with matches, all as the engine's own`);
+console.log(`  ok  ⑩ ${EASED.length} hand-checked cases; fuzz: ${b.eased} runs of a rewritten pattern, ${b.guarded} of one with guards for shared blanks and ${b.stopped} stopped early, ${b.matches} with matches, all as the engine's own`);

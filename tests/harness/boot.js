@@ -85,6 +85,7 @@ if (params.get('prewrap') === '1') { // another extension's wrapper, loaded firs
 }
 // The extension sizes some defaults by navigator.deviceMemory: pin it, so the defaults the tests expect do not depend on the machine.
 Object.defineProperty(navigator, 'deviceMemory', { value: Number(params.get('memory') ?? 8), configurable: true });
+if (params.get('ua')) Object.defineProperty(navigator, 'userAgent', { value: params.get('ua'), configurable: true });
 const seenHook = (mes) => mes + ' (seen)';
 const addSeenHook = (order) => MessageFormatter.addHook(seenHook, { stage: MessageFormatter.stage.AFTER_REGEX, order });
 if (params.get('seenhook') === '1') addSeenHook();

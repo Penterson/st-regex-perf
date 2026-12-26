@@ -171,6 +171,10 @@ export const REDOS = [
     ['\\bOOC:\\s*(.*)$', 'gim', null], ['(?<who>\\w+) waves', 'g', null], ['<br\\s*\\/?>', 'gi', null], ['\\p{L}+-\\d+', 'u', null],
     ['x[\\s\\S]*?\\d{3}', 'g', null], ['(?:ab)+!', '', null], ['[\\s\\S]*!', '', null], ['.*!', '', null], ['(.+?)\\n', '', null],
     ['("|\')(.*?)\\1', '', null], ['\\[(.*?)\\]', 'g', null], ['(?:<summary>)([\\s\\S]*?)(?:<\\/summary>)', 'g', null], ['(?=a+)+b', '', null],
+    // . stops at a \r as well, where neither the line break nor $ holds
+    ['(?:.+\\n?)+(?:\\n|$)', 'g', 'exp'], ['((?:.+\\n?)+)(?=\\n|$)', 'g', 'exp'], ['(?:.+\\s*)+(?:\\n|$)', 'g', null], ['(?:- .+(?:\\n|$))+', 'g', null],
+    // behind a guard of ⑩'s a blank can go one way only, but for the last one of a line where the first repeat goes on over it
+    ['(?:- *((?!(?= ).{2}).+)\\n)+<', 'g', null], ['(?:-\\s*((?!(?=\\s).{2}).+)\\n)+<', 'g', 'exp'], ['(?:- *((?!(?= ).).*)\\n)+<', 'g', null],
     // a round cannot end anywhere but at its delimiter: linear, or quadratic over the starting points at most
     ['(?:.*\\n)+END', 'g', null], ['(?:- .*\\n)+END', 'g', null], ['(?:[^\\S\\n]*\\n){3,}!', 'g', null], ['(?:<br\\s*\\/?>\\s*)+$', 'gi', null], ['(?:<[^>]+>\\s*)+$', 'g', null],
     ['(?:\\w+\\s)+END', 'g', null], ['(?:"[^"]*"\\s*)+$', 'g', null], ['(?:\\w+,\\s*)+\\w+!', 'g', null],
@@ -225,6 +229,16 @@ export const REDOS = [
     [`<info>${'\\w:\\s*(.*)\\n'.repeat(16)}<\\/info>`, 'g', 'exp'], [`<info>${'\\w:\\s*(.*)\\n'.repeat(8)}<\\/info>`, 'g', null], [`<info>${'\\w: (.*)\\n'.repeat(24)}<\\/info>`, 'g', null],
     // the repeated passage: every length of the first one is looked for in all that follows
     ['(.{20,})[\\s\\S]*?\\1', 'g', 'poly'], ['(\\b\\w+(?:\\s+\\w+){4,})[\\s\\S]*?\\1', 'g', 'poly'], ['<(\\w+)[^>]*>([\\s\\S]*?)<\\/\\1>', 'g', null], ['<(a|b)>\\s*([\\s\\S]*?)\\s*<\\/\\1>', 'g', null],
+    // a group that always matches, (.*), is nothing that could fail; nor is a line's end behind .*
+    ['이름\\s*[:：]?\\s*(.*)', 'g', null], ['이름\\s*[:：]?\\s*(.*)\\n나이', 'g', 'poly'], ['^\\s*#?\\s*(.*)$', 'gm', null], ['x\\s*(\\s*|a)', 'g', null],
+    ['((?:^\\d+\\.\\s+.*(?:\\n|$))+)', 'gm', null], ['(?:\\d+\\.\\s*.+(?:\\n|$))+', 'g', null], ['(?:\\d+\\.\\s*.+(?:\\n|$))+<end>', 'g', 'exp'], ['((?:^>\\s*.*(?=\\n|$)\\n?)+)', 'gm', null],
+    // a round ends where a lookahead says that its delimiter begins, unless the lookahead need not hold
+    ['(?:<p>(?:(?!<\\/p>)[\\s\\S])*<\\/p>\\s*)+<\\/div>', 'g', null], ['(?:(?:(?!<\\/p>)[\\s\\S])*<\\/p>\\s*)+<end>', 'g', 'exp'], ['"((?:\\\\"|(?!").)*)"', 'g', null],
+    ['(["\'])((?:\\\\\\1|(?!\\1).)*)\\1', 'g', null], ['(["\'])((?:\\\\.|(?!\\1).)*)\\1', 'g', 'exp'], ['(?:\\*\\*(?:(?!\\*\\*).)+\\*\\*\\s*)+$', 'gm', null], ['(?:\\*\\*(?:(?!\\*\\*){0,5}.)+\\*\\*\\s*)+$', 'gm', 'exp'],
+    // what follows the loop is how its round begins: without the last round it matches
+    ['tags:\\s*((?:[^,\\n]+,\\s*)*[^,\\n]+)', 'gi', null], ['tags:\\s*((?:[^,\\n]+,\\s*)*[^,\\n]+)!', 'gi', 'exp'], ['((?:\\w+\\s*,\\s*)*\\w+)', 'g', null],
+    // a choice between characters does not hide what comes after it; a round that has to be there can be empty, and another follow it
+    ['<a>(?:.|\\n)*?<b>\\s*,?\\s*;', 'g', 'poly'], ['(?:(?:\\r?\\n|)+- \\w+)+$', '', 'exp'], ['(?:(?:\\s?)+x)+!', '', 'exp'], ['(?:(?:\\s?)*x)+!', '', null], ['(?:(?:\\s|)x)+!', '', null],
     // what can be missing between two repeats
     ['\\s*,?\\s*;', 'g', 'poly'], ['x\\s*,?\\s*,?\\s*;', 'g', 'poly'], ['\\s*\\n?\\s*<br>', 'g', 'poly'], ['\\s*,\\s*;', 'g', null],
 ];
@@ -378,6 +392,13 @@ export const EASED = [
     ['([^<]|\\n)*<', '', '([^<])*<'], ['(.|\\s)*x', '', '([\\s\\S])*x'], ['(?:.|\\n)+', 'g', '(?:[^\\r\\u2028\\u2029])+'], ['(.|\\r|\\n)*', 's', '([\\s\\S])*'], ['x(?:(a|b)+y)*', '', 'x(?:([ab])+y)*'],
     ['(a|b)', '', null], ['(a|b){2,5}', '', null], ['(a|bc)*', '', null], ['(a+|b)*', '', null], ['(a|^)*', '', null], ['[\\s\\S]*', '', null],
     ['(?:[^<]|a)*', 'i', null], ['(?:\\W|a)*', 'iu', null], ['(?:[a\\]]|b)*', '', null], ['(?:[+-]|b)*', '', null],
+    // blanks two repeats can take: guards from the second such place on
+    ['a:\\s*(.*)\\nb:\\s*(.*)\\n', 'g', 'a:\\s*((?!(?=\\s).).*)\\nb:\\s*((?!(?=\\s).).*)\\n'], ['a:\\s*(.*)\\nb', 'g', null], ['a\\s*:?\\s*(.*)\\nb', '', 'a\\s*(?!(?=\\s).):?\\s*((?!(?=\\s).).*)\\nb'],
+    ['<b>\\s*(.*?)\\s*<', '', '<b>\\s*((?!(?=\\s).).*?)\\s*<'], ['<b>\\s*([\\s\\S]*?)\\s*<', '', '<b>\\s*((?!(?=\\s)[\\s\\S])[\\s\\S]*?)\\s*<'],
+    ['(?:- *(.+)\\n)+<', '', '(?:- *((?!(?= ).{2}).+)\\n)+<'], ['a *(.+)<b *(.+)<', '', 'a *((?!(?:(?= ).){2}).+)<b *((?!(?:(?= ).){2}).+)<'],
+    ['a\\s*(.*)$\\s*(.*)\\n', '', 'a\\s*((?!(?=\\s).).*)$\\s*((?!(?=\\s).).*)\\n'], ['\\[ *([^\\]|]*)(?:\\| *([^\\]|]*))?\\]', '', '\\[ *((?!(?= )[^\\]|])[^\\]|]*)(?:\\| *((?!(?= )[^\\]|])[^\\]|]*))?\\]'],
+    // not where the second has to take one, a blank can follow, the first is lazy, a backreference tells the ways apart or the text is read backwards
+    ['a\\s*:?\\s+(.*)\\nb:\\s*?(.*)\\n', '', null], ['a\\s*(.*)\\s+b\\s*(.*) ', '', null], ['(a)\\s*(.*)\\nb\\s*(.*)\\n\\1', '', null], ['(?<=a\\s*(.*)\\nb\\s*(.*)\\n)c', '', null], ['a\\s*(.*)\\nb\\s*(.*)\\n', 's', null],
 ];
 
 /**
@@ -396,14 +417,22 @@ export function fuzzBoost({ easeSource, lastStartOf, replaceUntil }, { seed, pat
     const choice = () => pick(['(', '(?:', '(?<n>']) + Array.from({ length: 2 + Math.floor(rand() * 2) }, () => pick(ONE)).join('|') + ')';
     const open = () => pick(['[\\s\\S]', '.', '\\w', '[^<]', choice(), '(?:a|bc)', '(?:a.)']) + pick(['*', '+', '*?', '+?', '{2,}']);
     const part = () => pick([() => pick(CHARS).replace(/[-.+\]]/g, '\\$&').replace(/\n/g, '\\n'), () => '<t>', () => '<\\/t>', open, () => '(?:a|<t>)', () => '(?=' + pick(['a', '<t>', '$']) + ')', () => '(?<=' + pick(['a', '<t>']) + ')', () => pick(['$', '\\b', '^']), () => '(' + open() + ')?'])();
+    const LABELS = ['a', 'b:', '이름', '-', '\\n', '<x>', 'c?', '', '^', '(a|b)', '\\w+'];
+    const field = () => pick(LABELS) + pick(['', '', '\\s*', ' *']) + pick(['', '', ':', ':?', '[:：]?', '(:)?', '\\s?', '-*']) + pick(['\\s*', '\\s*', '\\s*', '\\s+', ' *', '[ \\t]*', '[^\\S\\n]*', '\\s*?', '(\\s*)', '\\s{2,}'])
+        + pick(['(.*)', '(.*)', '(.*?)', '.*', '(.+)', '(.+?)', '([^<]*)', '([^\\n|]*)', '([\\s\\S]*?)', '((.*))', '(\\S*)', '(.*)?']) + pick(['', '', '\\s*', '\\s?', '\\s+'])
+        + pick(['\\n', '\\n', '\\n', '<', '\\|', '$', '(?:\\n|$)', 'a', '(?:x)?\\n', '\\s', '', '(?=\\n)', '\\S', '(?:\\|\\s*(.*))?<']);
+    const wraps = [(p) => p, (p) => p, (p) => `(?:${p})+`, (p) => `(?:${p})?`, (p) => `(?=${p})`, (p) => `(?!${p})b`, (p) => `(?<=${p})`, (p) => `(${p}|a)`, (p) => `(${p})\\1?`];
+    const fields = () => pick(wraps)(field() + (rand() < 0.7 ? field() : ''));
+    const WORDS = [' ', ' ', '  ', '   ', '\n', '\n', '\t', 'a', 'b:', ':', '：', '<', '|', 'x', '이름', '-', '\u3000', '\r', '<x>'];
     const all = (re, replace, str) => {
         const log = [];
         const out = replace(str, (...args) => { log.push(args); return '[' + args[0] + ']'; });
         return JSON.stringify([out, log, replace(str, '<$&>')]);
     };
-    const r = { seed, eased: 0, stopped: 0, matches: 0 };
+    const r = { seed, eased: 0, guarded: 0, stopped: 0, matches: 0 };
     for (let p = 0; p < patterns; p++) {
-        const source = (rand() < 0.6 ? open() : '') + Array.from({ length: 1 + Math.floor(rand() * 3) }, part).join('');
+        const window = rand() < 0.4;
+        const source = window ? fields() : (rand() < 0.6 ? open() : '') + Array.from({ length: 1 + Math.floor(rand() * 3) }, part).join('');
         const flags = [...'gimsu'].filter(f => rand() < (f === 'g' ? 0.8 : 0.3)).join('');
         let re;
         try { re = new RegExp(source, flags); } catch { continue; }
@@ -412,11 +441,11 @@ export function fuzzBoost({ easeSource, lastStartOf, replaceUntil }, { seed, pat
         const lastStart = lastStartOf(source, flags);
         if (!eased && !lastStart) continue;
         for (let k = 0; k < 16; k++) { // short texts: the engine's own run of (.|.|a)* is exponential in their length
-            const str = Array.from({ length: Math.floor(rand() * 8) }, () => pick(CHARS)).join('');
+            const str = Array.from({ length: Math.floor(rand() * 8) }, () => pick(window ? WORDS : CHARS)).join('');
             const want = all(re, (s, by) => s.replace(re, by), str);
             if (want.includes('[[')) r.matches++;
             if (eased) {
-                r.eased++;
+                r[window ? 'guarded' : 'eased']++;
                 const got = all(eased, (s, by) => s.replace(eased, by), str);
                 if (got !== want) throw new Error(`seed ${seed}: /${source}/${flags} as /${easedSource}/ on ${JSON.stringify(str)}: ${got}, want ${want}`);
             }
@@ -427,6 +456,6 @@ export function fuzzBoost({ easeSource, lastStartOf, replaceUntil }, { seed, pat
             }
         }
     }
-    if (r.eased < patterns / 2 || r.stopped < patterns / 2 || r.matches < patterns / 3) throw new Error('fuzzer too weak: ' + JSON.stringify(r));
+    if (r.eased < patterns / 2 || r.guarded < patterns / 2 || r.stopped < patterns / 2 || r.matches < patterns / 3) throw new Error('fuzzer too weak: ' + JSON.stringify(r));
     return r;
 }

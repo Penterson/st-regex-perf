@@ -52,7 +52,8 @@ export function setConverter(mode) { converterMode = mode; }
 export function Converter() {
     const extensions = []; // a function of the output, as a showdown 'output' extension would be
     this.addExtension = (fn) => { extensions.push(fn); };
-    this.getAllExtensions = () => ({ language: [], output: extensions.map(filter => ({ type: 'output', filter })) });
+    const own = { type: 'output', regex: /_/, replace: '_' }; // SillyTavern's, for underscores: not applied here
+    this.getAllExtensions = () => ({ language: [], output: [own, ...extensions.map(filter => ({ type: 'output', filter }))] });
     this.makeHtml = function (s) {
         const out = convert(s);
         return extensions.reduce((html, fn) => fn(html), out);

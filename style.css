@@ -237,6 +237,13 @@
     opacity: 0.85;
 }
 
+/* one of the slowest messages: a click goes there */
+.regex-perf-kit .rpk-goto {
+    cursor: pointer;
+    text-decoration: underline dotted;
+    text-underline-offset: 0.2em;
+}
+
 /* ---- table ---- */
 
 .regex-perf-kit .rpk-table-head {
@@ -299,6 +306,7 @@
 }
 
 .regex-perf-kit .rpk-table .rpk-col-name,
+.regex-perf-kit .rpk-table .rpk-col-src,
 .regex-perf-kit .rpk-table .rpk-col-lit,
 .regex-perf-kit .rpk-table .rpk-empty {
     text-align: left;

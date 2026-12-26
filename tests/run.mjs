@@ -12,14 +12,14 @@ const VARIANTS = { none: 'none', baseline: 'baseline', current: 'st-regex-perf' 
 /**
  * Opens a fresh harness page.
  * @param {'none'|'baseline'|'current'} variant
- * @param {{locale?: string, hooks?: boolean, settings?: object, prewrap?: boolean, old?: boolean, theme?: boolean, ready?: boolean, seenHook?: boolean, early?: string, memory?: number}} [options]
+ * @param {{locale?: string, hooks?: boolean, settings?: object, prewrap?: boolean, old?: boolean, theme?: boolean, ready?: boolean, seenHook?: boolean, early?: string, memory?: number, ua?: string}} [options]
  */
-async function open(variant, { locale = 'en', hooks = true, settings, prewrap = false, old = false, theme = false, ready = true, seenHook = false, early = '', memory } = {}) {
+async function open(variant, { locale = 'en', hooks = true, settings, prewrap = false, old = false, theme = false, ready = true, seenHook = false, early = '', memory, ua } = {}) {
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-    const extra = (hooks ? '' : '&hooks=0') + (settings ? '&settings=' + encodeURIComponent(JSON.stringify(settings)) : '') + (prewrap ? '&prewrap=1' : '') + (old ? '&old=1' : '') + (theme ? '&theme=1' : '') + (ready ? '' : '&ready=0') + (seenHook ? '&seenhook=1' : '') + (early ? `&early=${early}` : '') + (memory ? `&memory=${memory}` : '');
+    const extra = (hooks ? '' : '&hooks=0') + (settings ? '&settings=' + encodeURIComponent(JSON.stringify(settings)) : '') + (prewrap ? '&prewrap=1' : '') + (old ? '&old=1' : '') + (theme ? '&theme=1' : '') + (ready ? '' : '&ready=0') + (seenHook ? '&seenhook=1' : '') + (early ? `&early=${early}` : '') + (memory !== undefined ? `&memory=${memory}` : '') + (ua ? '&ua=' + encodeURIComponent(ua) : '');
     await page.goto(`${server.url}/?variant=${VARIANTS[variant]}&locale=${locale}${extra}`);
     await page.waitForFunction('window.__ready === true', { timeout: 20000 }).catch((e) => {
         throw new Error(`harness did not boot (${variant}): ${errors.join(' | ') || e.message}`);
@@ -62,7 +62,7 @@ for (const [name, fn] of tests) {
         failed++;
         console.log(`FAIL  ${name}\n      ${String(e?.stack ?? e).split('\n').slice(0, 12).join('\n      ')}`);
     } finally {
-        await context.close();
+        await context.close().catch((e) => console.log(`      (its pages did not close: ${e.message})`)); // a busy computer: the other tests still run
     }
 }
 await close();
